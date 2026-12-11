@@ -226,6 +226,31 @@ const AutoFluid = ({ tau = 15000 }) => {
 
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000';
 
+// Small fixed notice shown at the bottom of the screen for connection problems.
+function NoticeBar({ text, actionLabel, onAction, onDismiss }) {
+  return (
+    <div
+      role="alert"
+      className="fixed bottom-4 left-1/2 -translate-x-1/2 z-[9999] w-[calc(100%-2rem)] max-w-xl flex items-center gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 shadow-lg dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
+    >
+      <span className="flex-1">{text}</span>
+      {actionLabel && (
+        <button
+          type="button"
+          onClick={onAction}
+          className="shrink-0 rounded-lg bg-amber-900 px-3 py-1.5 font-medium text-white hover:bg-amber-800 dark:bg-amber-200 dark:text-amber-950"
+        >
+          {actionLabel}
+        </button>
+      )}
+      {onDismiss && (
+        <button type="button" onClick={onDismiss} aria-label="Dismiss" className="shrink-0 px-1 text-amber-700 dark:text-amber-300">
+          ✕
+        </button>
+      )}
+    </div>
+  );
+}
 
 export default function App() {
   const { isSignedIn, isLoaded, user } = useUser();
@@ -234,6 +259,11 @@ export default function App() {
   const [view, setView] = useState('landing');
   // Cold-start loader for signed-in users: 'loading' → 'ready' (data arrived) → 'gone'
   const [bootStage, setBootStage] = useState('loading');
+  // True once Clerk has taken too long to load, so the landing page can say so
+  // instead of leaving visitors on a blank screen.
+  const [authSlow, setAuthSlow] = useState(false);
+  // True when the backend never answered the first notebooks request.
+  const [backendDown, setBackendDown] = useState(false);
 
   const [message, setMessage] = useState('');
   const [chatHistory, setChatHistory] = useState([]);
@@ -839,7 +869,12 @@ export default function App() {
         await new Promise(r => setTimeout(r, 3000));
         token = (await getToken()) || token; // JWTs are short-lived; refresh while waiting
       }
-      if (!resp || !resp.ok) return;
+      if (!resp || resp.status >= 500) {
+        setBackendDown(true);
+        return;
+      }
+      setBackendDown(false);
+      if (!resp.ok) return;
       const data = await resp.json();
       const list = data.notebooks || [];
       setNotebooks(list);
@@ -1242,6 +1277,12 @@ export default function App() {
       console.warn('[Plan] fetchMyPlan error:', err);
     }
   };
+
+  useEffect(() => {
+    if (isLoaded) { setAuthSlow(false); return; }
+    const t = setTimeout(() => setAuthSlow(true), 12000);
+    return () => clearTimeout(t);
+  }, [isLoaded]);
 
   // Auth state drives view — sign in → workspace, sign out → landing.
   // We also call loadNotebooks() directly here to avoid waiting for the
@@ -2106,8 +2147,23 @@ export default function App() {
     return () => el.removeEventListener('wheel', handler);
   }, [showInsightModal]);
 
-  // Show nothing while Clerk loads auth state
-  if (!isLoaded) return null;
+  // While Clerk loads, show the landing page instead of a blank screen. If it
+  // never loads (blocked script, network or cookie problem), say so.
+  if (!isLoaded) {
+    const authNotReady = () => setAuthSlow(true);
+    return (
+      <>
+        <LandingPage onGetStarted={authNotReady} onLogin={authNotReady} />
+        {authSlow && (
+          <NoticeBar
+            text="Sign-in is taking longer than usual to load. Check your connection, or try refreshing the page."
+            actionLabel="Refresh"
+            onAction={() => window.location.reload()}
+          />
+        )}
+      </>
+    );
+  }
 
   // Signed-in users see the branded loader until the backend has answered
   if (isSignedIn && bootStage !== 'gone') {
@@ -2145,6 +2201,14 @@ export default function App() {
 
   return (
     <div className="flex flex-col h-dvh bg-white dark:bg-slate-950 overflow-hidden">
+      {backendDown && (
+        <NoticeBar
+          text="Mindpad's server isn't responding right now, so your notebooks couldn't load."
+          actionLabel="Try again"
+          onAction={() => { setBackendDown(false); loadNotebooks(); }}
+          onDismiss={() => setBackendDown(false)}
+        />
+      )}
       {/* ── Fixed PDF info tooltip — renders outside sidebar overflow ───────── */}
       {pdfInfoTooltip && (
         <div
