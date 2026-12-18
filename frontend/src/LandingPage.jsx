@@ -736,8 +736,12 @@ export default function LandingPage({ onGetStarted, onLogin }) {
               </div>
 
               {/* Desktop Spline 3D — hidden on mobile (too heavy) */}
-              <div className="hidden lg:block relative h-[720px] overflow-hidden">
-                <div className="absolute -right-64 top-1/2 -translate-y-[68%] w-[147%] h-[147%]">
+              {/* Wrapper bleeds to the right edge of the viewport so there's no white margin */}
+              <div
+                className="hidden lg:block relative h-[720px] overflow-hidden"
+                style={{ width: 'calc(100% + max(2rem, (100vw - 1536px) / 2 + 2rem))' }}
+              >
+                <div className="absolute -right-12 -bottom-28 w-[112%] h-[112%]">
                   <Spline scene="https://prod.spline.design/VbrCGKyoiSdZRD7p/scene.splinecode" />
                 </div>
               </div>
