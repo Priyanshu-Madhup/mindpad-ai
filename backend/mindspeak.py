@@ -7,10 +7,10 @@ One spoken turn, streamed back as Server-Sent Events so the reply starts playing
 before the model has finished writing it:
 
   1. Auth        — Clerk JWT via get_current_user().
-  2. Listen      — uploaded audio → Groq Whisper → transcript   (event: transcript)
+  2. Listen      — uploaded audio → OpenRouter STT → transcript   (event: transcript)
   3. Context     — last few voice turns from the notebook + top RAG chunks from the
                    selected PDFs (if any).
-  4. Think       — Qwen (OpenRouter) streams the reply token by token (event: token).
+  4. Think       — LLM (OpenRouter) streams the reply token by token (event: token).
   5. Speak       — every finished sentence is sent to the TTS voice right away, in
                    parallel with the model, and returned in order   (event: audio).
   6. Remember    — the user turn and the reply are appended to the notebook's
@@ -32,7 +32,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Header, HTTPException, UploadFile, File, Form
 from fastapi.responses import StreamingResponse
-from llm import llm_complete, synthesize_wav
+from llm import llm_complete, synthesize_wav, transcribe_audio
 from rag import retrieve_rag_context
 from motor.motor_asyncio import AsyncIOMotorClient
 from bson import ObjectId
@@ -53,11 +53,10 @@ FIRST_CHUNK_MIN   = 20                  # the first spoken piece may break at a 
 FIRST_CHUNK_LEN   = 45                  # ...and the buffer is at least this long (or ~70 chars at a word break)
 TTS_PIECE_CHARS   = 300                 # longer sentences are split so no single TTS call runs long
 
-# Fast voice. OpenRouter's default Kokoro took 7-17 s per sentence; x-ai/grok-voice-tts-1.0
-# answers in ~1-2 s, runs on the same OpenRouter key (no separate free-tier caps) and costs
-# about $0.015 per 1,000 characters. Kokoro stays as the fallback.
-TTS_MODEL = os.environ.get("MINDSPEAK_TTS_MODEL", "x-ai/grok-voice-tts-1.0")
-TTS_VOICE = os.environ.get("MINDSPEAK_TTS_VOICE", "eve")
+# Fast voice for live conversation, read from .env. If it is unset or fails, the
+# default TTS model (OPENROUTER_TTS_MODEL) is used instead.
+TTS_MODEL = os.environ.get("MINDSPEAK_TTS_MODEL", "")
+TTS_VOICE = os.environ.get("MINDSPEAK_TTS_VOICE", "")
 
 SYSTEM_PROMPT = (
     "You are Midy, the voice of Mindpad AI, in a live spoken conversation. "
@@ -91,19 +90,8 @@ def _sse(payload: dict) -> str:
 
 
 async def _transcribe(audio_bytes: bytes, filename: str) -> str:
-    """Groq Whisper speech-to-text (same model as POST /transcribe)."""
-    from chat import groq_sync
-
-    def _run():
-        out = groq_sync.audio.transcriptions.create(
-            file=(filename, audio_bytes),
-            model="whisper-large-v3-turbo",
-            temperature=0,
-            response_format="verbose_json",
-        )
-        return out.text
-
-    return (await asyncio.to_thread(_run) or "").strip()
+    """Speech-to-text via OpenRouter (same model as POST /transcribe)."""
+    return await transcribe_audio(audio_bytes, filename)
 
 
 def _speakable(text: str) -> str:
@@ -155,12 +143,13 @@ def _pieces(sentence: str) -> List[str]:
 
 
 async def _synth(text: str) -> bytes:
-    """Fast OpenRouter voice (about 1-2 s per sentence); falls back to Kokoro if it fails."""
-    try:
-        return await synthesize_wav(text, voice=TTS_VOICE, model=TTS_MODEL)
-    except Exception as e:
-        print(f"[MindSpeak] {TTS_MODEL} failed, falling back to Kokoro: {e}")
-        return await synthesize_wav(text, speed=1.15)
+    """Fast OpenRouter voice; falls back to the default TTS model if it is unset or fails."""
+    if TTS_MODEL:
+        try:
+            return await synthesize_wav(text, voice=TTS_VOICE, model=TTS_MODEL)
+        except Exception as e:
+            print(f"[MindSpeak] {TTS_MODEL} failed, falling back to default TTS: {e}")
+    return await synthesize_wav(text, speed=1.15)
 
 
 async def _load_history(oid: ObjectId, user_id: str) -> List[dict]:

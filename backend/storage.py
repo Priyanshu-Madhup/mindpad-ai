@@ -2,7 +2,7 @@
 storage.py — Storage usage & deletion API for Mindpad AI.
 
 GET  /storage/usage
-  Returns PDF metadata (doc_id, name, firebase_pdf_url), insight-canvas entries,
+  Returns PDF metadata (doc_id, name, pdf_url), insight-canvas entries,
   and all AI Studio feature data (mind maps, flashcards, quiz sessions, video
   suggestions, audio podcasts, visual podcasts) for the authenticated user so the
   frontend can display and manage all notebook-level stored data.
@@ -11,27 +11,25 @@ GET  /storage/summary
   Instant read of the tracked usage variable (users_meta.storage_used_bytes +
   per-category breakdown). Both are null until first computed.
 
-POST /storage/sync
-  One-time backfill: the frontend resolves Firebase file sizes for items that
-  have no stored size yet and posts them here; the total is then recomputed.
+POST /storage/upload   (multipart: kind, file, doc_id | notebook_id)
+  Stores a PDF, insight-canvas image or audio podcast in Cloudflare R2 under the
+  caller's own folder (see r2.py) and returns { url, size }. PDFs are also linked
+  to their pdf_docs rows here; canvas / audio URLs are saved by their PATCH routes.
 
 Tracking model
-  Every Firebase-hosted item stores its byte size in MongoDB when it is saved
+  Every R2-hosted item stores its byte size in MongoDB when it is saved
   (pdf_docs.size, notebooks.insight_canvas_size / audio_podcast_size /
   visual_podcast_size). After any upload, deletion or notebook removal,
   refresh_storage_used() recomputes the total from those stored sizes (MongoDB
-  only, no Firebase calls) and writes it to users_meta. If any item has no size
-  yet the variable is set to null and the frontend falls back to the one-time
-  Firebase lookup + /storage/sync.
+  only, no R2 calls) and writes it to users_meta.
 
 DELETE /storage/pdf/{doc_id}
   Removes all pdf_docs MongoDB rows for a given doc_id (covers dedup copies
   across multiple notebooks). Pinecone vectors are intentionally kept for
-  future dedup reuse. Returns the firebase_pdf_url for client-side deletion.
+  future dedup reuse. Deletes the PDF file from R2.
 
 DELETE /storage/canvas/{notebook_id}
-  Clears insight_canvas_url from the notebook document in MongoDB.
-  The frontend deletes the Firebase Storage file before calling this endpoint.
+  Deletes the notebook's insight canvas image from R2 and clears its URL in MongoDB.
 
 DELETE /storage/mind-map/{notebook_id}
   Clears mind_map_data from the notebook document in MongoDB.
@@ -46,22 +44,21 @@ DELETE /storage/video-suggestions/{notebook_id}
   Clears video_suggestions_data from the notebook document in MongoDB.
 
 DELETE /storage/audio-podcast/{notebook_id}
-  Clears audio_podcast_url from the notebook document in MongoDB.
-  The frontend deletes the Firebase Storage audio file before calling this.
+  Deletes the notebook's audio podcast from R2 and clears its URL in MongoDB.
 
 DELETE /storage/visual-podcast/{notebook_id}
-  Clears visual_podcast_url from the notebook document in MongoDB.
-  The frontend deletes the Firebase Storage video file before calling this.
+  Deletes the notebook's visual podcast from R2 and clears its URL in MongoDB.
 """
 
 import os
-from typing import List, Optional
+from typing import Optional
 
 from bson import ObjectId
-from fastapi import APIRouter, Header, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, File, Form, Header, HTTPException, UploadFile
 from motor.motor_asyncio import AsyncIOMotorClient
 from dotenv import load_dotenv
+
+import r2
 
 load_dotenv()
 
@@ -93,7 +90,7 @@ async def compute_breakdown(user_id: str) -> Optional[dict]:
     out = {"pdf": 0, "canvas": 0, "audio": 0, "visual": 0}
     seen: set[str] = set()
     async for doc in _pdf_docs_col.find(
-        {"user_id": user_id, "firebase_pdf_url": {"$nin": ["", None]}},
+        {"user_id": user_id, "pdf_url": {"$nin": ["", None]}},
         {"doc_id": 1, "size": 1},
     ):
         doc_id = doc.get("doc_id")
@@ -149,50 +146,109 @@ async def get_storage_summary(authorization: Optional[str] = Header(None)):
     return _summary_payload(bd)
 
 
-class _SyncItem(BaseModel):
-    type: str          # pdf | canvas | audio | visual
-    id: str            # doc_id for pdf, notebook_id otherwise
-    size: int
+# ── Upload ────────────────────────────────────────────────────────────────────
+_MB = 1024 * 1024
+_MAX_UPLOAD = {"pdf": 60 * _MB, "insight-canvas": 25 * _MB, "audio-podcast": 150 * _MB}
 
 
-class _SyncBody(BaseModel):
-    items: List[_SyncItem]
+def _sniff(kind: str, data: bytes):
+    """(extension, content type) if the bytes really are the kind of file claimed, else None."""
+    if kind == "pdf" and data[:5] == b"%PDF-":
+        return "pdf", "application/pdf"
+    if kind == "insight-canvas":
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return "png", "image/png"
+        if data[:3] == b"\xff\xd8\xff":
+            return "jpg", "image/jpeg"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "webp", "image/webp"
+    if kind == "audio-podcast":
+        if data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+            return "wav", "audio/wav"
+        if data[:3] == b"ID3" or data[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+            return "mp3", "audio/mpeg"
+    return None
 
 
-@router.post("/storage/sync")
-async def sync_storage_sizes(body: _SyncBody, authorization: Optional[str] = Header(None)):
-    """One-time backfill of sizes resolved client-side from Firebase metadata."""
+@router.post("/storage/upload")
+async def upload_file(
+    kind: str = Form(...),
+    file: UploadFile = File(...),
+    notebook_id: str = Form(""),
+    doc_id: str = Form(""),
+    authorization: Optional[str] = Header(None),
+):
+    """
+    Store a user's file in Cloudflare R2 inside their own folder and return its public URL.
+      kind = pdf             needs doc_id       -> users/{user}/pdfs/{doc_id}/{filename}
+      kind = insight-canvas  needs notebook_id  -> users/{user}/insight-canvas/{notebook}/{ts}.ext
+      kind = audio-podcast   needs notebook_id  -> users/{user}/audio-podcast/{notebook}/{ts}.ext
+    (Visual podcast videos are uploaded by the backend itself while it builds them.)
+    """
     from chat import get_current_user
     user_id, _ = await get_current_user(authorization)
 
-    size_field = {"canvas": "insight_canvas_size", "audio": "audio_podcast_size", "visual": "visual_podcast_size"}
-    for it in body.items:
-        size = max(int(it.size), 0)
-        if it.type == "pdf":
-            await _pdf_docs_col.update_many(
-                {"user_id": user_id, "doc_id": it.id}, {"$set": {"size": size}}
-            )
-        elif it.type in size_field:
-            try:
-                oid = ObjectId(it.id)
-            except Exception:
-                continue
-            await _notebooks_col.update_one(
-                {"_id": oid, "user_id": user_id}, {"$set": {size_field[it.type]: size}}
-            )
-    bd = await refresh_storage_used(user_id)
-    return _summary_payload(bd)
+    if kind not in _MAX_UPLOAD:
+        raise HTTPException(status_code=400, detail="Unsupported upload kind")
+    if not r2.is_configured():
+        raise HTTPException(status_code=503, detail="File storage is not configured")
+
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty file")
+    if len(data) > _MAX_UPLOAD[kind]:
+        raise HTTPException(status_code=413, detail="File is too large")
+    sniffed = _sniff(kind, data)
+    if not sniffed:
+        raise HTTPException(status_code=415, detail="File type does not match the upload kind")
+    ext, content_type = sniffed
+
+    if kind == "pdf":
+        if not doc_id:
+            raise HTTPException(status_code=400, detail="doc_id is required for PDFs")
+        row = await _pdf_docs_col.find_one({"doc_id": doc_id, "user_id": user_id}, {"name": 1})
+        if not row:
+            raise HTTPException(status_code=404, detail="PDF not found")
+        name = row.get("name") or "document.pdf"
+        if not name.lower().endswith(".pdf"):
+            name += ".pdf"
+        key = r2.build_key(user_id, kind, doc_id, name)
+        url = await r2.upload_bytes(key, data, content_type)
+        # one file serves every notebook that shares this doc_id
+        await _pdf_docs_col.update_many(
+            {"doc_id": doc_id, "user_id": user_id}, {"$set": {"pdf_url": url, "size": len(data)}}
+        )
+        await refresh_storage_used(user_id)
+    else:
+        if not notebook_id:
+            raise HTTPException(status_code=400, detail="notebook_id is required")
+        try:
+            oid = ObjectId(notebook_id)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid notebook ID")
+        if not await _notebooks_col.find_one({"_id": oid, "user_id": user_id}, {"_id": 1}):
+            raise HTTPException(status_code=404, detail="Notebook not found")
+        key = r2.build_key(user_id, kind, notebook_id, r2.timestamped(ext))
+        url = await r2.upload_bytes(key, data, content_type)
+
+    print(f"[Storage] Uploaded {kind} ({len(data)//1024} KB) -> {key}")
+    return {"url": url, "size": len(data)}
+
+
+async def discard_replaced_file(old_url: str, new_url: str) -> None:
+    """After a notebook's file URL changes, remove the previous object so it does not linger."""
+    if old_url and old_url != new_url:
+        await r2.delete_url(old_url)
 
 
 @router.get("/storage/usage")
 async def get_storage_usage(authorization: Optional[str] = Header(None)):
     """
-    Returns PDF docs, insight-canvas Firebase URLs, and all AI Studio feature
+    Returns PDF docs, insight-canvas URLs, and all AI Studio feature
     metadata for the authenticated user so the frontend can display and manage them.
-    Firebase-hosted items (PDFs, canvas, audio/visual podcasts) return URLs so the
-    frontend can resolve their file sizes via Firebase getMetadata().
+    R2-hosted items (PDFs, canvas, audio/visual podcasts) return their URL and stored size.
     MongoDB-only items (mind maps, flashcards, quiz sessions, video suggestions)
-    return count-based metadata only — they don't consume Firebase storage quota.
+    return count-based metadata only — they don't consume file storage quota.
     """
     from chat import get_current_user  # local import avoids circular dependency
     user_id, _ = await get_current_user(authorization)
@@ -203,15 +259,15 @@ async def get_storage_usage(authorization: Optional[str] = Header(None)):
     pdfs: list[dict] = []
     async for doc in _pdf_docs_col.find(
         {"user_id": user_id},
-        {"doc_id": 1, "name": 1, "firebase_pdf_url": 1, "size": 1},
+        {"doc_id": 1, "name": 1, "pdf_url": 1, "size": 1},
     ):
         doc_id = doc.get("doc_id", "")
-        url    = doc.get("firebase_pdf_url", "")
+        url    = doc.get("pdf_url", "")
         if not doc_id or not url or doc_id in seen:
             continue
         seen.add(doc_id)
         pdfs.append({
-            "doc_id": doc_id, "name": doc.get("name", ""), "firebase_pdf_url": url,
+            "doc_id": doc_id, "name": doc.get("name", ""), "pdf_url": url,
             "size": doc["size"] if _is_size(doc.get("size")) else None,
         })
 
@@ -243,7 +299,7 @@ async def get_storage_usage(authorization: Optional[str] = Header(None)):
         nb_id   = str(nb["_id"])
         nb_name = nb.get("name", "Untitled Notebook")
 
-        # Insight Canvas (Firebase-hosted image)
+        # Insight Canvas (R2-hosted image)
         if nb.get("insight_canvas_url"):
             canvas_urls.append({
                 "url":         nb["insight_canvas_url"],
@@ -252,7 +308,7 @@ async def get_storage_usage(authorization: Optional[str] = Header(None)):
                 "size":        nb['insight_canvas_size'] if _is_size(nb.get('insight_canvas_size')) else None,
             })
 
-        # Mind Map (pure MongoDB JSON — no Firebase file)
+        # Mind Map (pure MongoDB JSON — no stored file)
         if nb.get("mind_map_data"):
             mm = nb["mind_map_data"]
             # Count total nodes to give user a sense of size
@@ -264,7 +320,7 @@ async def get_storage_usage(authorization: Optional[str] = Header(None)):
                 "node_count":  node_count,
             })
 
-        # Flashcards (pure MongoDB — no Firebase file)
+        # Flashcards (pure MongoDB — no stored file)
         if nb.get("flashcards_data"):
             fd = nb["flashcards_data"]
             mind_maps_cards = fd.get("cards", [])
@@ -275,7 +331,7 @@ async def get_storage_usage(authorization: Optional[str] = Header(None)):
                 "card_count":  len(mind_maps_cards),
             })
 
-        # Quiz Session (pure MongoDB — no Firebase file)
+        # Quiz Session (pure MongoDB — no stored file)
         if nb.get("quiz_data"):
             qd = nb["quiz_data"]
             quiz_sessions.append({
@@ -286,7 +342,7 @@ async def get_storage_usage(authorization: Optional[str] = Header(None)):
                 "question_count": len(qd.get("questions", [])),
             })
 
-        # Video Suggestions (pure MongoDB metadata — no Firebase file)
+        # Video Suggestions (pure MongoDB metadata — no stored file)
         if nb.get("video_suggestions_data"):
             vsd = nb["video_suggestions_data"]
             video_suggestions.append({
@@ -296,7 +352,7 @@ async def get_storage_usage(authorization: Optional[str] = Header(None)):
                 "video_count": len(vsd.get("videos", [])),
             })
 
-        # Audio Podcast (Firebase-hosted audio file)
+        # Audio Podcast (R2-hosted audio file)
         if nb.get("audio_podcast_url"):
             audio_podcasts.append({
                 "url":         nb["audio_podcast_url"],
@@ -305,7 +361,7 @@ async def get_storage_usage(authorization: Optional[str] = Header(None)):
                 "size":        nb['audio_podcast_size'] if _is_size(nb.get('audio_podcast_size')) else None,
             })
 
-        # Visual Podcast (Firebase-hosted video file)
+        # Visual Podcast (R2-hosted video file)
         if nb.get("visual_podcast_url"):
             visual_podcasts.append({
                 "url":         nb["visual_podcast_url"],
@@ -350,7 +406,7 @@ async def delete_pdf_storage(
     """
     Deletes all pdf_docs MongoDB rows for this doc_id (covers multi-notebook
     dedup entries). Pinecone vectors are kept for future dedup reuse.
-    Returns firebase_pdf_url so the frontend can remove the file from Firebase.
+    Also deletes the PDF file from R2.
     """
     from chat import get_current_user
     user_id, _ = await get_current_user(authorization)
@@ -359,11 +415,13 @@ async def delete_pdf_storage(
     if not doc:
         raise HTTPException(status_code=404, detail="PDF not found")
 
-    firebase_pdf_url = doc.get("firebase_pdf_url", "")
+    pdf_url = doc.get("pdf_url", "")
     await _pdf_docs_col.delete_many({"doc_id": doc_id, "user_id": user_id})
+    if pdf_url:
+        await r2.delete_url(pdf_url)
     await refresh_storage_used(user_id)
     print(f"[Storage] Deleted all pdf_docs rows for doc_id={doc_id} (Pinecone vectors kept)")
-    return {"firebase_pdf_url": firebase_pdf_url}
+    return {"status": "ok"}
 
 
 # ── Insight Canvas ────────────────────────────────────────────────────────────
@@ -375,7 +433,7 @@ async def delete_canvas_storage(
 ):
     """
     Clears insight_canvas_url from the notebook in MongoDB.
-    The frontend must delete the Firebase Storage file before calling this.
+    Also deletes the file(s) from R2.
     """
     from chat import get_current_user
     user_id, _ = await get_current_user(authorization)
@@ -391,6 +449,7 @@ async def delete_canvas_storage(
     )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Notebook not found")
+    await r2.delete_prefix(f"{r2.user_prefix(user_id)}insight-canvas/{notebook_id}/")
     await refresh_storage_used(user_id)
 
     print(f"[Storage] Cleared insight_canvas_url for notebook={notebook_id}")
@@ -406,7 +465,7 @@ async def delete_mind_map_storage(
 ):
     """
     Clears mind_map_data from the notebook in MongoDB.
-    Pure MongoDB data — no Firebase file to delete.
+    Pure MongoDB data — no stored file to delete.
     """
     from chat import get_current_user
     user_id, _ = await get_current_user(authorization)
@@ -436,7 +495,7 @@ async def delete_flashcards_storage(
 ):
     """
     Clears flashcards_data from the notebook in MongoDB.
-    Pure MongoDB data — no Firebase file to delete.
+    Pure MongoDB data — no stored file to delete.
     """
     from chat import get_current_user
     user_id, _ = await get_current_user(authorization)
@@ -466,7 +525,7 @@ async def delete_quiz_storage(
 ):
     """
     Clears quiz_data from the notebook in MongoDB.
-    Pure MongoDB data — no Firebase file to delete.
+    Pure MongoDB data — no stored file to delete.
     """
     from chat import get_current_user
     user_id, _ = await get_current_user(authorization)
@@ -496,7 +555,7 @@ async def delete_video_suggestions_storage(
 ):
     """
     Clears video_suggestions_data from the notebook in MongoDB.
-    Pure MongoDB data — no Firebase file to delete.
+    Pure MongoDB data — no stored file to delete.
     """
     from chat import get_current_user
     user_id, _ = await get_current_user(authorization)
@@ -526,7 +585,7 @@ async def delete_audio_podcast_storage(
 ):
     """
     Clears audio_podcast_url from the notebook in MongoDB.
-    The frontend must delete the Firebase Storage audio file before calling this.
+    Also deletes the file(s) from R2.
     """
     from chat import get_current_user
     user_id, _ = await get_current_user(authorization)
@@ -542,6 +601,7 @@ async def delete_audio_podcast_storage(
     )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Notebook not found")
+    await r2.delete_prefix(f"{r2.user_prefix(user_id)}audio-podcast/{notebook_id}/")
     await refresh_storage_used(user_id)
 
     print(f"[Storage] Cleared audio_podcast_url for notebook={notebook_id}")
@@ -557,7 +617,7 @@ async def delete_visual_podcast_storage(
 ):
     """
     Clears visual_podcast_url from the notebook in MongoDB.
-    The frontend must delete the Firebase Storage video file before calling this.
+    Also deletes the file(s) from R2.
     """
     from chat import get_current_user
     user_id, _ = await get_current_user(authorization)
@@ -573,6 +633,7 @@ async def delete_visual_podcast_storage(
     )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Notebook not found")
+    await r2.delete_prefix(f"{r2.user_prefix(user_id)}visual-podcast/{notebook_id}/")
     await refresh_storage_used(user_id)
 
     print(f"[Storage] Cleared visual_podcast_url for notebook={notebook_id}")

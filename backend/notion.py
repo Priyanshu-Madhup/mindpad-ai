@@ -31,7 +31,7 @@ import hmac
 import hashlib
 import base64
 from datetime import datetime, timezone
-from typing import Optional, List
+from typing import Optional
 
 import httpx
 from bson import ObjectId
@@ -248,8 +248,8 @@ async def _index_notion_to_rag(
 
     print(f"[Notion RAG] '{page_title}' → {total_tokens} tokens")
 
-    # ── Dynamic chunking (same Groq call as PDFs) ─────────────────────────────
-    # For very short pages (< 200 tokens) skip the Groq call and use 1 chunk
+    # ── Dynamic chunking (same LLM call as PDFs) ─────────────────────────────
+    # For very short pages (< 200 tokens) skip the LLM call and use 1 chunk
     if total_tokens < 200:
         num_chunks_target = 1
     else:
@@ -312,7 +312,7 @@ async def _index_notion_to_rag(
         "uploaded_at":      datetime.now(timezone.utc),
         "selected":         True,
         "summary":          "",
-        "firebase_pdf_url": "",
+        "pdf_url": "",
         "pdf_hash":         "",
         "source":           "notion",
         "notion_page_id":   page_id,

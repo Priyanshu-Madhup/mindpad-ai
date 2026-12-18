@@ -8,7 +8,7 @@ Pipeline (POST /mind-map):
   2. RAG retrieval — Pinecone top-5 chunks from the selected PDFs, using a broad
                      topic-extraction query.
   3. Fail fast     — HTTP 400 if no PDFs are selected, HTTP 422 if nothing is retrieved.
-  4. LLM           — Qwen (OpenRouter) builds a hierarchical { label, children } JSON tree.
+  4. LLM           — LLM (OpenRouter) builds a hierarchical { label, children } JSON tree.
   5. Parse         — <think> blocks and markdown fences are stripped; the outermost
                      JSON object is extracted and loaded.
   6. Return        — { tree } for the frontend (MindMapModal.jsx) to lay out with d3-hierarchy.
@@ -134,7 +134,7 @@ async def generate_mind_map(
     """
     Generate an interactive mind map JSON tree from selected PDFs.
     1. Retrieves top-5 RAG chunks with a comprehensive topic-extraction query.
-    2. Feeds context to Qwen to produce a hierarchical JSON tree.
+    2. Feeds context to the LLM to produce a hierarchical JSON tree.
     Returns the tree JSON for the frontend to render with D3.
     """
     user_id, _ = await _auth(authorization)

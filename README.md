@@ -17,16 +17,16 @@ Mindpad AI is a full-stack AI research workspace. You create isolated notebooks,
 - **Notion Integration** — import Notion pages directly into a notebook via OAuth 2.0; pages are indexed into Pinecone with an AI-generated summary
 - **Live Web Search** — Serper.dev-powered Google search injected into the prompt
 - **Deep Research Mode** — Serper → Firecrawl scraping → dual-namespace Pinecone RAG (top 3 web chunks + top 2 PDF chunks)
-- **AI Image Generation** — `openai/gpt-image-2` via OpenRouter, persisted to Firebase Storage
-- **Voice Input / TTS** — Groq Whisper STT and Kokoro-82M TTS (OpenRouter)
+- **AI Image Generation** — an OpenRouter image model, persisted to Cloudflare R2
+- **Voice Input / TTS** — OpenRouter speech-to-text and text-to-speech
 - **Mind Map Generator** — D3-powered interactive mind map from your PDFs
-- **Video Suggestions** — AI Studio feature that reads your PDF summaries from MongoDB, uses Qwen 3.7 Flash to craft 4 focused YouTube search queries via Serper.dev, and surfaces relevant educational videos in an in-app player (persists per notebook across page reloads)
+- **Video Suggestions** — AI Studio feature that reads your PDF summaries from MongoDB, uses the shared LLM to craft 4 focused YouTube search queries via Serper.dev, and surfaces relevant educational videos in an in-app player (persists per notebook across page reloads)
 - **Flashcards** — AI-generated Q&A flip cards from your PDFs; persists per notebook
-- **Quiz Mode** — AI Studio feature that generates configurable multiple-difficulty quizzes (1–10 questions, Easy/Medium/Hard) from PDF summaries + Pinecone chunks. Users type **or speak** (Whisper) answers; each is evaluated by the LLM for score/10, strengths, and areas to improve. Full session — questions, answers, evaluations, and progress — is persisted to MongoDB so reopening the modal resumes exactly where the user left off. Results panel shows per-question breakdown with delete option.
+- **Quiz Mode** — AI Studio feature that generates configurable multiple-difficulty quizzes (1–10 questions, Easy/Medium/Hard) from PDF summaries + Pinecone chunks. Users type **or speak** voice answers; each is evaluated by the LLM for score/10, strengths, and areas to improve. Full session — questions, answers, evaluations, and progress — is persisted to MongoDB so reopening the modal resumes exactly where the user left off. Results panel shows per-question breakdown with delete option.
 - **Multilingual Responses** — 12 Indian and global languages
 - **Subscription Plans** — Free / Plus (₹49/mo) / Pro (₹99/mo) via Razorpay; plan stored in MongoDB and enforced on every login
 - **Storage Caps** — 50 MB (Free) · 200 MB (Plus) · 500 MB (Pro) — enforced at PDF upload; displayed live in Preferences
-- **Storage Usage Dashboard** — Preferences panel shows real-time Firebase storage consumption (PDFs + Insight Canvas) with segmented progress bar, per-file breakdown, and one-click permanent deletion
+- **Storage Usage Dashboard** — Preferences panel shows real-time storage consumption (PDFs, Insight Canvas, audio and visual podcasts) with segmented progress bar, per-file breakdown, and one-click permanent deletion
 - **Coupon Management** — admin-only panel (accessible via the navbar Tag icon) to create, list, and delete percentage-based discount coupons; coupons are stored in MongoDB with per-coupon usage counts, optional max-use caps, and plan-scoped applicability (All / Plus / Pro)
 - **Welcome & Upgrade Emails** — branded HTML emails via Gmail SMTP on first login and after plan upgrade
 - **Admin Broadcast** — admin can push in-app notifications **or** send branded emails to all registered users
@@ -64,14 +64,14 @@ npm run dev                    # http://localhost:3000
 |---|---|
 | Frontend | React 19, Vite, Tailwind CSS 4, Framer Motion, Clerk |
 | Backend | Python 3.11+, FastAPI, Uvicorn |
-| LLM / STT / TTS | OpenRouter (Qwen 3.7 Flash text + vision, `gpt-image-2` images, Kokoro-82M TTS), Groq (Whisper STT only) |
+| LLM / STT / TTS | OpenRouter only — text, vision, image, speech-to-text and text-to-speech models are named in `backend/.env` |
 | Vector DB | Pinecone — `multilingual-e5-large` (1024-dim), dual namespaces |
 | Database | MongoDB Atlas (motor 3.x async driver) |
 | Auth | Clerk (RS256 JWT + webhooks + Backend API) |
 | Payments | Razorpay (HMAC-SHA256 signature verification) |
 | Notion | Notion OAuth 2.0, Notion API v1 |
 | Search / Scrape | Serper.dev, Firecrawl |
-| Storage | Firebase Storage (generated images + PDFs) |
+| Storage | Cloudflare R2 (PDFs, Insight Canvas images, audio and visual podcasts) — one folder per user |
 | Email | Gmail SMTP SSL — welcome + plan upgrade + admin broadcast |
 | Hosting | Vercel (frontend), Railway (backend) |
 
@@ -91,7 +91,7 @@ mindpad_ai/
 │   ├── notion.py            # Notion OAuth 2.0 + sync + RAG + summary
 │   ├── storage.py           # Storage usage & deletion API (GET /storage/usage, DELETE /storage/pdf|canvas)
 │   ├── video_suggestions.py # Video Suggestions router — fetches PDF summaries from MongoDB,
-│   │                        #   generates YouTube search queries via Qwen 3.7 Flash + Serper.dev /videos
+│   │                        #   generates YouTube search queries via the shared LLM + Serper.dev /videos
 │   ├── flashcards.py        # Flashcards router — PDF summary + Pinecone → LLM → Q&A cards
 │   ├── quiz.py              # Quiz Mode router — generates difficulty-aware questions from PDF
 │   │                        #   summaries + Pinecone chunks; evaluates typed/spoken answers
@@ -113,7 +113,7 @@ mindpad_ai/
 │       ├── LandingPage.jsx
 │       ├── MindMapModal.jsx
 │       ├── AuthPage.jsx
-│       └── firebase.jsx
+│       └── r2.js
 ├── README.md
 └── DETAILED_README.md
 ```
@@ -142,7 +142,15 @@ Payments are processed by **Razorpay** (live keys). On successful payment, the p
 
 ```env
 OPENROUTER_API_KEY=
-GROQ_API_KEY=            # Whisper speech-to-text only
+OPENROUTER_MODEL=         # text + vision model ID
+OPENROUTER_IMAGE_MODEL=   # image model ID
+OPENROUTER_TTS_MODEL=     # text-to-speech model ID
+OPENROUTER_STT_MODEL=     # speech-to-text model ID
+R2_ACCOUNT_ID=              # Cloudflare R2 object storage
+R2_ACCESS_KEY_ID=
+R2_SECRET_ACCESS_KEY=
+R2_BUCKET=mindpad-ai
+R2_PUBLIC_URL=             # public bucket address, no trailing slash
 PINECONE_API_KEY=
 PINECONE_INDEX_NAME=mindpad-ai
 MONGODB_URI=
@@ -168,13 +176,6 @@ ALLOWED_ORIGINS=https://mindpad-ai.vercel.app
 VITE_BACKEND_URL=https://<your-railway-backend>.up.railway.app
 VITE_CLERK_PUBLISHABLE_KEY=
 VITE_RAZORPAY_KEY_ID=
-VITE_FIREBASE_API_KEY=
-VITE_FIREBASE_AUTH_DOMAIN=
-VITE_FIREBASE_PROJECT_ID=
-VITE_FIREBASE_STORAGE_BUCKET=
-VITE_FIREBASE_MESSAGING_SENDER_ID=
-VITE_FIREBASE_APP_ID=
-VITE_FIREBASE_MEASUREMENT_ID=
 ```
 
 ---

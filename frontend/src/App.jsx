@@ -74,7 +74,7 @@ import FlashcardsModal from './FlashcardsModal.jsx';
 import VisualPodcastModal from './VisualPodcastModal.jsx';
 import AudioPodcastModal from './AudioPodcastModal.jsx';
 import QuizModal from './QuizModal.jsx';
-import MindSpeakModal from './MindSpeakModal.jsx';
+import MindSpeakModal, { MS_LINE_MS, MS_POINT_MS, MS_ORB_SHRINK_MS } from './MindSpeakModal.jsx';
 import PreferencesModal from './PreferencesModal.jsx';
 import CouponManagerModal from './CouponManagerModal.jsx';
 import PricingModal from './PricingModal.jsx';
@@ -84,8 +84,7 @@ import LoadingScreen from './LoadingScreen.jsx';
 import MediaLoader from './MediaLoader.jsx';
 import mindpadLogo from './mindpad_ai_logo.png';
 import mindpadLogoDark from './mindpad_ai_logo_dark.png';
-import { storage } from './firebase.jsx';
-import { ref, uploadBytes, getDownloadURL, deleteObject } from 'firebase/storage';
+import { uploadToStorage } from './r2.js';
 
 const LANGUAGES = [
   { code: 'en', label: 'English', native: 'English' },
@@ -135,7 +134,7 @@ const StudioTool = ({ icon: Icon, label, onClick, loading = false, done = false,
   return (
     <button
       onClick={handleClick}
-      className="relative aspect-square bg-white dark:bg-slate-800 rounded-lg p-4 flex flex-col items-center justify-center text-center gap-3 hover:shadow-md transition-all border border-slate-100 dark:border-slate-700 group"
+      className="studio-card relative aspect-square bg-white dark:bg-slate-800 rounded-xl p-3 flex flex-col items-center justify-center text-center gap-3 shadow-[0_1px_2px_rgba(15,23,42,0.04)] hover:shadow-[0_8px_20px_-6px_rgba(15,23,42,0.18)] transition-all duration-200 border border-slate-200/80 dark:border-slate-700 group"
     >
       {done && (
         <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-1 ring-white dark:ring-slate-800" />
@@ -148,7 +147,7 @@ const StudioTool = ({ icon: Icon, label, onClick, loading = false, done = false,
             initial={{ opacity: 1 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0, transition: { duration: 0.2 } }}
-            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none', borderRadius: '0.5rem', overflow: 'hidden' }}
+            style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none', borderRadius: '0.75rem', overflow: 'hidden' }}
             viewBox="0 0 100 100"
             preserveAspectRatio="none"
           >
@@ -165,10 +164,10 @@ const StudioTool = ({ icon: Icon, label, onClick, loading = false, done = false,
           </motion.svg>
         )}
       </AnimatePresence>
-      <div className="w-12 h-12 rounded-full bg-slate-50 dark:bg-slate-700/60 flex items-center justify-center group-hover:bg-primary/5 dark:group-hover:bg-slate-600/60 transition-colors">
-        <Icon className="w-6 h-6 text-primary dark:text-slate-300" />
+      <div className="w-12 h-12 rounded-full bg-slate-100 dark:bg-slate-700/60 flex items-center justify-center group-hover:bg-primary group-hover:scale-110 dark:group-hover:bg-slate-600/60 transition-all duration-200">
+        <Icon className="w-6 h-6 text-primary dark:text-slate-300 group-hover:text-white transition-colors duration-200" />
       </div>
-      <span className="text-[10px] font-bold font-display text-primary dark:text-slate-300 uppercase tracking-tight">{label}</span>
+      <span className="text-[10px] font-bold font-display text-slate-600 group-hover:text-primary dark:text-slate-300 uppercase tracking-wide leading-tight transition-colors">{label}</span>
     </button>
   );
 };
@@ -225,6 +224,8 @@ const AutoFluid = ({ tau = 15000 }) => {
 };
 
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000';
+// AI model name shown in tooltips; set VITE_MODEL_NAME in frontend/.env (and the Vercel variables).
+const MODEL_NAME = import.meta.env.VITE_MODEL_NAME || 'our AI model';
 
 
 export default function App() {
@@ -306,13 +307,9 @@ export default function App() {
   const [showVisualPodcastModal, setShowVisualPodcastModal] = useState(false);
   const [showMindSpeak, setShowMindSpeak] = useState(false);
   const [mindSpeakOrigin, setMindSpeakOrigin] = useState(null); // viewport point the UI collapses into
-  const [msCollapsed, setMsCollapsed] = useState(false);          // sidebars + chat bar drawn into the orb
+  const [msCollapsed, setMsCollapsed] = useState(false);          // sidebars + chat bar collapsed into the orb
   const msRestoreTimer = useRef(null);
-  const msPiecesTimer = useRef(null);
-  const msRects = useRef({});                    // natural centre of each collapsible element
-  const [msPieces, setMsPieces] = useState(null); // the three blobs the orb splits into on close
-  // Seconds each blob spends flying to its place before that element grows out of it.
-  const MS_FLIGHT = { input: 1.0, left: 1.3, right: 1.38 };
+  const msOverlays = useRef([]);                 // the line / dot markers drawn during the animation
 
   const openMindSpeak = () => {
     const box = document.querySelector('[data-tour="chat-input"]')?.getBoundingClientRect();
@@ -322,89 +319,140 @@ export default function App() {
     setRightDrawerOpen(false);
     setSidebarOpen(false);
     clearTimeout(msRestoreTimer.current);
-    clearTimeout(msPiecesTimer.current);
-    setMsPieces(null);
     setShowMindSpeak(true);
     setMsCollapsed(true);
   };
 
-  // Closing: the orb splits into three blobs. Each floats along its own curve to where the left
-  // panel, the AI Studio panel and the chat bar belong; there it becomes a dot, stretches into a
-  // horizontal line, and then grows vertically into the full element (see the effect below).
   const closeMindSpeak = () => {
-    const r = document.querySelector('[data-ms-orb]')?.getBoundingClientRect();
-    const targets = ['left', 'right', 'input']
-      .filter((kind) => msRects.current[kind])
-      .map((kind) => ({ kind, ...msRects.current[kind] }));
-    if (r && targets.length) {
-      setMsPieces({ cx: r.left + r.width / 2, cy: r.top + r.height / 2, w: r.width, targets });
-    }
-    clearTimeout(msPiecesTimer.current);
-    msPiecesTimer.current = setTimeout(() => setMsPieces(null), 1900);
     setShowMindSpeak(false);
     setMsCollapsed(false);
   };
 
-  // MindSpeak choreography. Opening: the panels spiral inward (scale + rotate about the orb
-  // origin, accelerating, staggered) and the chat bar follows, then the orb is born there.
-  // Closing: each element is revealed by a Web Animation timed to its blob's arrival.
+  // MindSpeak choreography.
+  //  Opening: the chat bar squeezes vertically into a straight line, the line squeezes
+  //  horizontally into a point, and the sidebars do the same in parallel. The point then
+  //  swells into the orb (MindSpeakModal) which rises to the centre.
+  //  Closing: the exact reverse. The orb sinks back into a point, the point stretches into a
+  //  line, and the line opens vertically into the chat bar while the sidebars open with it.
   useEffect(() => {
     if (!msCollapsed) return undefined;
+    clearTimeout(msRestoreTimer.current);
+    msOverlays.current.forEach((o) => o.remove());
+    msOverlays.current = [];
+
     const wraps = [...document.querySelectorAll('[data-ms-wrap]')];
     const fades = [...document.querySelectorAll('[data-ms-fade]')];
-    const { x, y } = mindSpeakOrigin || { x: window.innerWidth / 2, y: window.innerHeight - 80 };
-    const spin = { left: '-7deg', right: '7deg', input: '0deg' };
-    const inDelay = { left: 0, right: 0.06, input: 0.22 };
-    wraps.forEach((el) => {
+    wraps.forEach((el) => el.getAnimations().forEach((a) => a.cancel()));
+
+    const DOT = 10;                                    // px, diameter of the point
+    const ORB_BG = 'radial-gradient(circle at 35% 30%, #ffffff 0%, #dcdcdc 28%, #7a7a7a 62%, #262626 88%, #050505 100%)';
+    const T_LINE = MS_LINE_MS;                         // chat bar -> line
+    const T_POINT = MS_POINT_MS;                       // line -> point
+    const T_ALL = T_LINE + T_POINT;
+    const EASE = 'cubic-bezier(0.65, 0, 0.35, 1)';
+
+    // Each element's size and centre, and a small marker (line, then dot) drawn on top of it,
+    // because a bar squeezed to 1px would otherwise be invisible.
+    const items = wraps.map((el) => {
       const r = el.getBoundingClientRect();
-      const kind = el.dataset.msWrap;
-      msRects.current[kind] = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-      el.style.transformOrigin = `${x - r.left}px ${y - r.top}px`;
-      el.style.pointerEvents = 'none';
-      el.style.transition =
-        `scale 1.0s cubic-bezier(0.7, 0, 0.84, 0) ${inDelay[kind] ?? 0}s, ` +
-        `rotate 1.0s cubic-bezier(0.5, 0, 0.75, 0) ${inDelay[kind] ?? 0}s, ` +
-        `filter 0.55s ease ${(inDelay[kind] ?? 0) + 0.45}s`;   // dissolve only near the end so the shapes visibly shrink first
-    });
-    fades.forEach((el) => { el.style.transition = 'filter 1.2s ease, opacity 1.2s ease'; });
-    const raf = requestAnimationFrame(() => {
-      wraps.forEach((el) => {
-        el.style.scale = '0.02';
-        el.style.rotate = spin[el.dataset.msWrap] || '0deg';
-        el.style.filter = 'blur(10px) opacity(0)';
+      if (el.dataset.msWrap !== 'input') {             // sidebars just slide away, like their toggle
+        el.style.pointerEvents = 'none';
+        return { el, mark: null, kind: el.dataset.msWrap, w: r.width, h: r.height };
+      }
+      const mark = document.createElement('div');
+      Object.assign(mark.style, {
+        position: 'fixed', zIndex: '70', pointerEvents: 'none', opacity: '0',
+        left: `${r.left + r.width / 2 - DOT / 2}px`, top: `${r.top + r.height / 2 - DOT / 2}px`,
+        width: `${DOT}px`, height: `${DOT}px`, borderRadius: '9999px', background: ORB_BG,
       });
+      document.body.appendChild(mark);
+      msOverlays.current.push(mark);
+      el.style.pointerEvents = 'none';
+      el.style.transformOrigin = '50% 50%';
+      return { el, mark, kind: el.dataset.msWrap, w: r.width, h: Math.max(r.height, 1) };
+    });
+    const lineT = (w) => `scale(${Math.max(w / DOT, 1)}, 0.3)`;          // DOT-wide marker stretched into a 3px line
+
+    const SLIDE = 550;                                 // ms, same feel as the sidebar toggle
+    const SLIDE_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+    const away = (kind) => (kind === 'left' ? '-100% 0' : '100% 0');
+    const openAnims = items.map(({ el, mark, kind, w, h }) => {
+      if (!mark) {
+        return el.animate([
+          { translate: '0 0', opacity: 1 },
+          { translate: away(kind), opacity: 0 },
+        ], { duration: SLIDE, fill: 'forwards', easing: SLIDE_EASE });
+      }
+      const yLine = Math.min(3 / h, 1);
+      const split = T_LINE / T_ALL;
+      const mTot = T_ALL + 250;                        // the dot fades once the orb has taken over
+      mark.animate([
+        { opacity: 0, transform: lineT(w), offset: 0 },
+        { opacity: 0, transform: lineT(w), offset: Math.max(split * T_ALL / mTot - 0.03, 0) },
+        { opacity: 1, transform: lineT(w), offset: split * T_ALL / mTot, easing: EASE },
+        { opacity: 1, transform: 'scale(1, 1)', offset: T_ALL / mTot },
+        { opacity: 0, transform: 'scale(1, 1)', offset: 1 },
+      ], { duration: mTot, fill: 'forwards' });
+      return el.animate([
+        { scale: '1 1', opacity: 1, offset: 0, easing: EASE },
+        { scale: `1 ${yLine}`, opacity: 1, offset: Math.max(split - 0.04, 0) },
+        { scale: `1 ${yLine}`, opacity: 0, offset: split },
+        { scale: `0.02 ${yLine}`, opacity: 0, offset: 1 },
+      ], { duration: T_ALL, fill: 'forwards' });
+    });
+
+    fades.forEach((el) => { el.style.transition = `filter ${T_ALL}ms ease, opacity ${T_ALL}ms ease`; });
+    const raf = requestAnimationFrame(() => {
       fades.forEach((el) => { el.style.filter = 'blur(6px)'; el.style.opacity = '0.07'; el.style.pointerEvents = 'none'; });
     });
+
     return () => {
       cancelAnimationFrame(raf);
-      const anims = wraps.map((el) => {
-        const kind = el.dataset.msWrap;
-        const delay = (MS_FLIGHT[kind] ?? 1) * 1000 - 120;   // start just as its blob lands
-        el.style.transition = 'none';
-        el.style.transformOrigin = '50% 50%';                // grow from its own centre now
-        el.style.scale = ''; el.style.rotate = ''; el.style.filter = '';
+      openAnims.forEach((a) => a.cancel());
+      const T_SHRINK = MS_ORB_SHRINK_MS;               // the orb sinks into a point first
+      const T_H = 440;                                 // point -> line
+      const T_V = 560;                                 // line -> full height
+      const T_TOT = T_H + T_V;
+      const hand = T_H / T_TOT;
+      const closeAnims = items.map(({ el, mark, kind, w, h }) => {
+        if (!mark) {                                   // sidebars slide back in as the bar opens
+          return el.animate([
+            { translate: away(kind), opacity: 0 },
+            { translate: '0 0', opacity: 1 },
+          ], { duration: SLIDE, delay: T_SHRINK + T_H, fill: 'both', easing: SLIDE_EASE });
+        }
+        const yLine = Math.min(3 / h, 1);
+        // the marker: dot -> line, handing over to the real element at the line stage
+        const mDur = 100 + T_H + 60;
+        mark.animate([
+          { opacity: 0, transform: 'scale(1, 1)', offset: 0 },
+          { opacity: 1, transform: 'scale(1, 1)', offset: 100 / mDur, easing: EASE },
+          { opacity: 1, transform: lineT(w), offset: (100 + T_H) / mDur },
+          { opacity: 0, transform: lineT(w), offset: 1 },
+        ], { duration: mDur, delay: T_SHRINK - 100, fill: 'both' });
         return el.animate([
-          { scale: '0.02 0.02', filter: 'blur(6px) opacity(0)', offset: 0 },
-          { scale: '0.04 0.04', filter: 'blur(0px) opacity(1)', offset: 0.1, easing: 'ease-out' },   // a dot
-          { scale: '1 0.04', offset: 0.5, easing: 'cubic-bezier(0.25, 1.12, 0.4, 1)' },              // widens into a horizontal line
-          { scale: '1 1', offset: 1 },                                                                // then grows vertically
-        ], { duration: 1050, delay, fill: 'both', easing: 'cubic-bezier(0.3, 0.9, 0.3, 1)' });
+          { scale: `0.02 ${yLine}`, opacity: 0, offset: 0, easing: EASE },
+          { scale: `1 ${yLine}`, opacity: 0, offset: hand },
+          { scale: `1 ${yLine}`, opacity: 1, offset: Math.min(hand + 0.001, 1), easing: 'cubic-bezier(0.3, 0.9, 0.3, 1)' },
+          { scale: '1 1', opacity: 1, offset: 1 },
+        ], { duration: T_TOT, delay: T_SHRINK, fill: 'both' });
       });
       fades.forEach((el) => {
-        el.style.transition = 'filter 1.1s ease 0.9s, opacity 1.1s ease 0.9s';
+        el.style.transition = `filter ${T_V}ms ease ${T_SHRINK + T_H}ms, opacity ${T_V}ms ease ${T_SHRINK + T_H}ms`;
         el.style.filter = '';
         el.style.opacity = '';
       });
-      setTimeout(() => {   // everything has landed: drop the animations and inline styles
-        anims.forEach((a) => a.cancel());
-        wraps.concat(fades).forEach((el) => {
-          el.style.transition = ''; el.style.transformOrigin = ''; el.style.pointerEvents = '';
-        });
-      }, 1300 + 1050 + 1100);
+      msRestoreTimer.current = setTimeout(() => {      // everything is back: drop animations and inline styles
+        closeAnims.forEach((a) => a.cancel());
+        msOverlays.current.forEach((o) => o.remove());
+        msOverlays.current = [];
+        items.forEach(({ el }) => { el.style.transformOrigin = ''; el.style.pointerEvents = ''; });
+        fades.forEach((el) => { el.style.transition = ''; el.style.pointerEvents = ''; });
+      }, T_SHRINK + T_TOT + 250);
     };
   }, [msCollapsed]); // eslint-disable-line react-hooks/exhaustive-deps
   const [visualPodcastData, setVisualPodcastData] = useState({});
-  // visualPodcastData: { [notebookId]: firebaseUrl }
+  // visualPodcastData: { [notebookId]: videoUrl }
   const [isGeneratingVisualPodcast, setIsGeneratingVisualPodcast] = useState(false);
   const [visualPodcastResults, setVisualPodcastResults] = useState({});
   // visualPodcastResults: { [notebookId]: { video_b64, slides, topic } }
@@ -421,7 +469,7 @@ export default function App() {
   // Audio Podcast state
   const [showAudioPodcastModal, setShowAudioPodcastModal] = useState(false);
   const [audioPodcastData, setAudioPodcastData] = useState({});
-  // audioPodcastData: { [notebookId]: firebaseUrl }
+  // audioPodcastData: { [notebookId]: audioUrl }
   const [isGeneratingAudioPodcast, setIsGeneratingAudioPodcast] = useState(false);
   const [audioPodcastResults, setAudioPodcastResults] = useState({});
   // audioPodcastResults: { [notebookId]: { audio_b64, script, topic, word_count } }
@@ -992,33 +1040,19 @@ export default function App() {
       setOpenNotebookId(notebookId);
       uploaded = pdf;
 
-      // ── Upload raw PDF to Firebase Storage ─────────────────────────────────
-      // Skip Firebase upload only if the backend reused vectors AND a valid URL already exists.
-      // If firebase_pdf_url is empty (dedup anchor after notebook deletion), re-upload the file.
-      if (pdf.reused && pdf.firebase_pdf_url) {
-        console.log('[Firebase] Skipping upload — PDF already indexed & stored (reused vectors).');
-      } else if (pdf.doc_id && user?.id) {
+      // ── Store the raw PDF in Cloudflare R2 (users/{user}/pdfs/{doc_id}/) ────
+      // Skip only if the backend reused vectors AND a valid URL already exists.
+      // If pdf_url is empty (dedup anchor after notebook deletion), upload the file again.
+      if (pdf.reused && pdf.pdf_url) {
+        console.log('[Storage] Skipping upload — PDF already indexed & stored (reused vectors).');
+      } else if (pdf.doc_id) {
         // Run in background so it doesn't block the summary display
         (async () => {
           try {
-            const storagePath = `pdfs/${user.id}/${pdf.doc_id}/${file.name}`;
-            const storageRef = ref(storage, storagePath);
-            await uploadBytes(storageRef, file, { contentType: 'application/pdf' });
-            const firebaseUrl = await getDownloadURL(storageRef);
-            console.log('[Firebase] PDF uploaded:', firebaseUrl);
-
-            // Save Firebase URL back to MongoDB via backend
-            const t = await getToken();
-            if (t) {
-              await fetch(`${BACKEND_URL}/pdfs/${pdf.doc_id}/firebase-url`, {
-                method: 'PATCH',
-                headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${t}` },
-                body: JSON.stringify({ firebase_pdf_url: firebaseUrl }),
-              });
-              console.log('[MongoDB] Firebase PDF URL saved for doc_id:', pdf.doc_id);
-            }
-          } catch (fbErr) {
-            console.error('[Firebase PDF upload failed]', fbErr);
+            await uploadToStorage({ backendUrl: BACKEND_URL, getToken, kind: 'pdf', file, docId: pdf.doc_id });
+            console.log('[Storage] PDF stored for doc_id:', pdf.doc_id);
+          } catch (stErr) {
+            console.error('[Storage] PDF upload failed', stErr);
             // Non-fatal — Pinecone embeddings still work; PDF just won't be re-downloadable
           }
         })();
@@ -1045,30 +1079,13 @@ export default function App() {
         },
       });
 
-      // Update local UI immediately regardless of Firebase outcome
+      // Update local UI immediately. The backend deletes the file from R2 itself
+      // (Pinecone vectors are kept for dedup reuse).
+      if (!res.ok) console.warn('[PDF delete] backend returned', res.status);
       setNotebookPdfs(prev => ({
         ...prev,
         [notebookId]: (prev[notebookId] || []).filter(p => p.doc_id !== docId),
       }));
-
-      // Delete raw PDF from Firebase Storage (Pinecone vectors are kept for dedup reuse)
-      if (res.ok) {
-        const data = await res.json().catch(() => ({}));
-        const firebaseUrl = data.firebase_pdf_url;
-        if (firebaseUrl) {
-          (async () => {
-            try {
-              // Firebase Storage SDK can delete by full download URL via ref(storage, url)
-              const fileRef = ref(storage, firebaseUrl);
-              await deleteObject(fileRef);
-              console.log('[Firebase] PDF file deleted from Storage:', docId);
-            } catch (fbErr) {
-              // Non-fatal — MongoDB row is already gone; orphaned file is harmless
-              console.warn('[Firebase] PDF Storage delete failed (non-fatal):', fbErr.message);
-            }
-          })();
-        }
-      }
     } catch (err) {
       console.error('[PDF delete]', err);
     }
@@ -1112,24 +1129,7 @@ export default function App() {
         }
       }
 
-      // Clean up Firebase Storage files in the background (non-blocking)
-      if (res.ok) {
-        const data = await res.json().catch(() => ({}));
-        const urls = data.firebase_pdf_urls || [];
-        if (urls.length > 0) {
-          (async () => {
-            for (const url of urls) {
-              try {
-                await deleteObject(ref(storage, url));
-                console.log('[Firebase] Deleted PDF from storage:', url.slice(0, 60));
-              } catch (fbErr) {
-                // Non-fatal — MongoDB + Pinecone already cleaned up
-                console.warn('[Firebase] Storage delete failed (non-fatal):', fbErr.message);
-              }
-            }
-          })();
-        }
-      }
+      if (!res.ok) console.warn('[Notebook delete] backend returned', res.status);   // R2 files are removed by the backend
     } catch (err) {
       console.error('Failed to delete notebook:', err);
     }
@@ -1183,7 +1183,7 @@ export default function App() {
         return;
       }
       const data = await resp.json();
-      // Restore image messages stored as __FBIMG__ (Firebase URL) or legacy __IMG__ (base64) in DB
+      // Restore image messages stored as __FBIMG__ (stored image URL) or legacy __IMG__ (base64) in DB
       const restored = (data.messages || []).map(msg => {
         if (msg.role === 'assistant' && typeof msg.content === 'string') {
           if (msg.content.startsWith('__FBIMG__')) {
@@ -1344,7 +1344,8 @@ export default function App() {
         if (twIntervalRef.current) return;
         twIntervalRef.current = setInterval(() => {
           if (twQueueRef.current.length === 0) return;
-          const ch = twQueueRef.current.shift();
+          // 2 characters per tick = 2x typing speed
+          const ch = twQueueRef.current.splice(0, 2).join('');
           twDisplayRef.current += ch;
           const snap = twDisplayRef.current;
           setChatHistory(prev => {
@@ -1577,7 +1578,7 @@ export default function App() {
 
       const data = await res.json();
 
-      // Upload infographic to Firebase Storage
+      // Upload infographic to R2 (users/{user}/insight-canvas/{notebook}/)
       const base64 = data.data_url.split(',')[1];
       const mimeType = data.data_url.split(';')[0].split(':')[1] || 'image/png';
       const byteChars = atob(base64);
@@ -1585,20 +1586,19 @@ export default function App() {
       for (let i = 0; i < byteChars.length; i++) byteArr[i] = byteChars.charCodeAt(i);
       const blob = new Blob([byteArr], { type: mimeType });
 
-      const filename = `insight-canvas/${notebookId}/${Date.now()}.png`;
-      const storageRef = ref(storage, filename);
-      await uploadBytes(storageRef, blob);
-      const firebaseUrl = await getDownloadURL(storageRef);
+      const { url: canvasUrl } = await uploadToStorage({
+        backendUrl: BACKEND_URL, getToken, kind: 'insight-canvas', file: blob, filename: 'canvas.png', notebookId,
+      });
 
-      console.log('[Insight Canvas] Uploaded to Firebase:', firebaseUrl);
-      setInsightCanvasImages(prev => ({ ...prev, [notebookId]: firebaseUrl }));
+      console.log('[Insight Canvas] Uploaded to R2:', canvasUrl);
+      setInsightCanvasImages(prev => ({ ...prev, [notebookId]: canvasUrl }));
 
       // Persist to MongoDB so it survives page refresh
       const saveToken = await getToken();
       fetch(`${BACKEND_URL}/notebooks/${notebookId}/insight-canvas`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${saveToken}` },
-        body: JSON.stringify({ url: firebaseUrl, size: blob.size }),
+        body: JSON.stringify({ url: canvasUrl, size: blob.size }),
       }).catch(e => console.warn('[Insight Canvas] Failed to persist URL:', e));
     } catch (err) {
       console.error('[Insight Canvas]', err);
@@ -1942,11 +1942,11 @@ export default function App() {
 
       if (!doneData) throw new Error('No response received from server.');
 
-      // Backend already uploaded to Firebase — store URL directly
+      // Backend already stored the video in R2 — keep its URL
       setVisualPodcastData(prev => ({ ...prev, [notebookId]: doneData.url }));
       setVisualPodcastResults(prev => ({ ...prev, [notebookId]: { url: doneData.url, slides: doneData.slides, topic: doneData.topic } }));
 
-      // Persist Firebase URL to MongoDB notebook
+      // Persist the video URL to the notebook in MongoDB
       (async () => {
         try {
           const saveToken = await getToken();
@@ -1955,7 +1955,7 @@ export default function App() {
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${saveToken}` },
             body: JSON.stringify({ url: doneData.url, size: doneData.size }),
           });
-          console.log('[VisualPodcast] Saved Firebase URL to MongoDB:', notebookId);
+          console.log('[VisualPodcast] Saved video URL to MongoDB:', notebookId);
         } catch (saveErr) {
           console.error('[VisualPodcast auto-save]', saveErr);
         }
@@ -2014,25 +2014,24 @@ export default function App() {
       const data = await res.json();
       setAudioPodcastResults(prev => ({ ...prev, [notebookId]: data }));
 
-      // Auto-save to Firebase + MongoDB in background
+      // Auto-save to R2 + MongoDB in background
       (async () => {
         try {
           const raw = atob(data.audio_b64);
           const arr = new Uint8Array(raw.length);
           for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i);
           const blob = new Blob([arr], { type: 'audio/wav' });
-          const storagePath = `audio-podcasts/${user?.id}/${notebookId}/${Date.now()}.wav`;
-          const storageRef = ref(storage, storagePath);
-          await uploadBytes(storageRef, blob, { contentType: 'audio/wav' });
-          const firebaseUrl = await getDownloadURL(storageRef);
+          const { url: audioUrl } = await uploadToStorage({
+            backendUrl: BACKEND_URL, getToken, kind: 'audio-podcast', file: blob, filename: 'podcast.wav', notebookId,
+          });
           const saveToken = await getToken();
           await fetch(`${BACKEND_URL}/notebooks/${notebookId}/audio-podcast`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${saveToken}` },
-            body: JSON.stringify({ url: firebaseUrl, size: blob.size }),
+            body: JSON.stringify({ url: audioUrl, size: blob.size }),
           });
-          setAudioPodcastData(prev => ({ ...prev, [notebookId]: firebaseUrl }));
-          console.log('[AudioPodcast] Auto-saved to Firebase:', notebookId);
+          setAudioPodcastData(prev => ({ ...prev, [notebookId]: audioUrl }));
+          console.log('[AudioPodcast] Auto-saved to R2:', notebookId);
         } catch (saveErr) {
           console.error('[AudioPodcast auto-save]', saveErr);
         }
@@ -2070,12 +2069,6 @@ export default function App() {
     };
     try {
       const token = await getToken();
-      if (kind === 'canvas') {
-        const url = insightCanvasImages[notebookId];
-        if (url && !url.startsWith('data:')) {
-          try { await deleteObject(ref(storage, url)); } catch { /* already gone */ }
-        }
-      }
       await fetch(`${BACKEND_URL}/storage/${kind}/${notebookId}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
@@ -2544,41 +2537,6 @@ export default function App() {
           } catch (e) { console.warn('[Quiz] Delete failed:', e); }
         }}
       />
-
-      {/* ── MindSpeak: the three blobs the orb splits into when it closes ─────────── */}
-      {msPieces && msPieces.targets.map((t) => {
-        const W = msPieces.w;
-        const size = W * 0.3;
-        const dx = t.x - msPieces.cx;
-        const dy = t.y - msPieces.cy;
-        // where each blob drifts first, as the orb splits apart
-        const split = { left: { x: -0.2 * W, y: 0.02 * W }, right: { x: 0.2 * W, y: 0.02 * W }, input: { x: 0, y: 0.19 * W } }[t.kind];
-        const start = { left: { x: -0.07 * W, y: 0 }, right: { x: 0.07 * W, y: 0 }, input: { x: 0, y: 0.07 * W } }[t.kind];
-        const dur = MS_FLIGHT[t.kind] ?? 1.2;
-        return (
-          <motion.div
-            key={`ms-piece-${t.kind}`}
-            className="fixed z-[70] rounded-full pointer-events-none"
-            style={{
-              left: msPieces.cx - size / 2, top: msPieces.cy - size / 2, width: size, height: size,
-              background: 'radial-gradient(circle at 35% 30%, #ffffff 0%, #dcdcdc 28%, #7a7a7a 62%, #262626 88%, #050505 100%)',
-            }}
-            initial={{ x: start.x, y: start.y, scale: 1, opacity: 0 }}
-            animate={{
-              x: [start.x, split.x, dx],
-              y: [start.y, split.y, dy],
-              scale: [1, 1.06, 0.14],
-              opacity: [1, 1, 1, 0],
-            }}
-            transition={{
-              x: { duration: dur, times: [0, 0.28, 1], ease: ['easeOut', 'easeInOut'] },
-              y: { duration: dur, times: [0, 0.28, 1], ease: ['easeOut', t.kind === 'input' ? 'easeInOut' : 'circOut'] },
-              scale: { duration: dur, times: [0, 0.28, 1], ease: ['easeOut', 'easeIn'] },
-              opacity: { duration: dur, times: [0, 0.28, 0.9, 1] },
-            }}
-          />
-        );
-      })}
 
       {/* ── MindSpeak (live voice conversation) ─────────────────────────────── */}
       <AnimatePresence>
@@ -3526,7 +3484,7 @@ export default function App() {
                                 <div className="relative group">
                                   <span className="flex items-center justify-center w-3.5 h-3.5 rounded-full border border-slate-300 dark:border-slate-500 text-slate-400 dark:text-slate-500 text-[9px] font-bold cursor-default leading-none select-none">i</span>
                                   <div className="pointer-events-none absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 w-44 rounded-lg bg-slate-800 dark:bg-slate-900 text-white text-[10px] leading-snug px-2.5 py-1.5 opacity-0 group-hover:opacity-100 transition-opacity duration-150 z-50 shadow-lg">
-                                    Qwen 3.7 Flash · top-5 chunks · detailed answers
+                                    {MODEL_NAME} · top-5 chunks · detailed answers
                                   </div>
                                 </div>
                               </div>
@@ -3574,7 +3532,7 @@ export default function App() {
                                 <div className="relative group">
                                   <span className="flex items-center justify-center w-3.5 h-3.5 rounded-full border border-slate-300 dark:border-slate-500 text-slate-400 dark:text-slate-500 text-[9px] font-bold cursor-default leading-none select-none">i</span>
                                   <div className="pointer-events-none absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 w-48 rounded-lg bg-slate-800 dark:bg-slate-900 text-white text-[10px] leading-snug px-2.5 py-1.5 opacity-0 group-hover:opacity-100 transition-opacity duration-150 z-50 shadow-lg">
-                                    Extracts &amp; indexes PDF images via Qwen 3.7 Flash
+                                    Extracts &amp; indexes PDF images via {MODEL_NAME}
                                   </div>
                                 </div>
                               </div>
@@ -3678,7 +3636,7 @@ export default function App() {
           <div
             ref={chatScrollRef}
             data-ms-fade
-            className="flex-1 overflow-y-auto px-4 md:px-8 py-6 md:py-10 pb-4">
+            className="flex-1 overflow-y-auto px-4 md:pl-2 md:pr-8 py-6 md:py-10 pb-4">
             <div className="w-full max-w-full space-y-8 overflow-x-hidden">
               {/* Welcome / Analysing state — empty chat + no history loading */}
               {!historyLoading && chatHistory.length === 0 && (
@@ -4423,8 +4381,8 @@ export default function App() {
                   <p className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">Transform your research into media assets.</p>
                 </div>
 
-                <div ref={studioScrollRef} className="p-6 overflow-y-auto flex-1">
-                  <div className="grid grid-cols-2 gap-4">
+                <div ref={studioScrollRef} className="p-5 overflow-y-auto flex-1">
+                  <div className="grid grid-cols-2 gap-3">
                     {(() => {
                       const scrollDown = () => setTimeout(() => studioScrollRef.current?.scrollTo({ top: studioScrollRef.current.scrollHeight, behavior: 'smooth' }), 950);
                       return (<>
@@ -4441,21 +4399,6 @@ export default function App() {
                   </div>
 
                   <div className="mt-8 space-y-4">
-                    <h4 className="text-[10px] uppercase tracking-widest font-bold text-slate-400 dark:text-slate-500">Contextual Reference</h4>
-                    <motion.div
-                      whileHover={{ y: -2 }}
-                      className="bg-white dark:bg-slate-800 p-4 rounded-xl border-l-4 border-l-primary shadow-sm border border-slate-100 dark:border-slate-700"
-                    >
-                      <p className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase mb-2 tracking-wider">Decoherence in Qubits</p>
-                      <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">Environmental factors (temp, noise) leading to information loss in quantum systems...</p>
-                      <img
-                        className="mt-3 rounded-lg w-full h-24 object-cover"
-                        alt="Quantum particles"
-                        src="https://lh3.googleusercontent.com/aida-public/AB6AXuAaJQNo9Aqcgrq_ao1grn4YLD8RgenX-FXCJJRbJXn2uIOVGY4Pwyg6JCG77YJA7njolIxEbbynzDhzHTuXERlSPlFvoVb3fUA4cp7vEbqzO3i2x3kTnLkA-B0jNb-REaWtyXQV488d9zJfaCPzNHv4IYxXH7qBkbBKK6tlax1lqBpeaxa1WIDh-l5N02MEGw3VG-Pk7mSteSUXop45QpLuNbH-teniH0mRvyUeowznAJXbx3eZKpPe-5IYbcBdjmyeQoGsUPvOFKTo"
-                        referrerPolicy="no-referrer"
-                      />
-                    </motion.div>
-
                     {/* ── Insight Canvas result box — per notebook ───────────── */}
                     <AnimatePresence>
                       {(isGeneratingInsight || insightCanvasImages[activeNotebookId]) && (
@@ -4467,7 +4410,7 @@ export default function App() {
                           transition={{ duration: 0.2, ease: 'easeOut' }}
                           aria-disabled={isGeneratingInsight}
                           onClick={() => { if (!isGeneratingInsight) { setCanvasZoom(1); setCanvasPan({ x: 0, y: 0 }); setShowInsightModal(true); } }}
-                          className="relative overflow-hidden w-full flex items-center gap-3 px-4 py-3 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition-all cursor-pointer aria-disabled:cursor-default text-left group"
+                          className="studio-card studio-card-clip relative overflow-hidden w-full flex items-center gap-3 px-4 py-3 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition-all cursor-pointer aria-disabled:cursor-default text-left group"
                         >
                           {isGeneratingInsight && <AutoFluid tau={40000} />}
                           {/* Icon area */}
@@ -4512,7 +4455,7 @@ export default function App() {
                           transition={{ duration: 0.2, ease: 'easeOut' }}
                           aria-disabled={isGeneratingMindMap}
                           onClick={() => { if (!isGeneratingMindMap) setShowMindMapModal(true); }}
-                          className="relative overflow-hidden w-full flex items-center gap-3 px-4 py-3 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition-all cursor-pointer aria-disabled:cursor-default text-left group"
+                          className="studio-card studio-card-clip relative overflow-hidden w-full flex items-center gap-3 px-4 py-3 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition-all cursor-pointer aria-disabled:cursor-default text-left group"
                         >
                           {isGeneratingMindMap && <AutoFluid tau={15000} />}
                           <div className="relative w-10 h-10 rounded-full bg-primary/8 dark:bg-primary/15 flex items-center justify-center shrink-0">
@@ -4554,7 +4497,7 @@ export default function App() {
                           transition={{ duration: 0.2, ease: 'easeOut' }}
                           aria-disabled={isGeneratingVideos}
                           onClick={() => { if (!isGeneratingVideos) setShowVideoModal(true); }}
-                          className="relative overflow-hidden w-full flex items-center gap-3 px-4 py-3 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition-all cursor-pointer aria-disabled:cursor-default text-left group"
+                          className="studio-card studio-card-clip relative overflow-hidden w-full flex items-center gap-3 px-4 py-3 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition-all cursor-pointer aria-disabled:cursor-default text-left group"
                         >
                           {isGeneratingVideos && <AutoFluid tau={12000} />}
                           <div className="relative w-10 h-10 rounded-full bg-primary/8 dark:bg-primary/15 flex items-center justify-center shrink-0">
@@ -4596,7 +4539,7 @@ export default function App() {
                           transition={{ duration: 0.2, ease: 'easeOut' }}
                           aria-disabled={isGeneratingFlashcards}
                           onClick={() => { if (!isGeneratingFlashcards) setShowFlashcardsModal(true); }}
-                          className="relative overflow-hidden w-full flex items-center gap-3 px-4 py-3 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition-all cursor-pointer aria-disabled:cursor-default text-left group"
+                          className="studio-card studio-card-clip relative overflow-hidden w-full flex items-center gap-3 px-4 py-3 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition-all cursor-pointer aria-disabled:cursor-default text-left group"
                         >
                           {isGeneratingFlashcards && <AutoFluid tau={15000} />}
                           <div className="relative w-10 h-10 rounded-full bg-primary/8 dark:bg-primary/15 flex items-center justify-center shrink-0">
@@ -4638,7 +4581,7 @@ export default function App() {
                           transition={{ duration: 0.2, ease: 'easeOut' }}
                           aria-disabled={isGeneratingQuiz}
                           onClick={() => { if (!isGeneratingQuiz) setShowQuizModal(true); }}
-                          className="relative overflow-hidden w-full flex items-center gap-3 px-4 py-3 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition-all cursor-pointer aria-disabled:cursor-default text-left group"
+                          className="studio-card studio-card-clip relative overflow-hidden w-full flex items-center gap-3 px-4 py-3 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition-all cursor-pointer aria-disabled:cursor-default text-left group"
                         >
                           {isGeneratingQuiz && <AutoFluid tau={15000} />}
                           <div className="relative w-10 h-10 rounded-full bg-primary/8 dark:bg-primary/15 flex items-center justify-center shrink-0">
@@ -4678,7 +4621,7 @@ export default function App() {
                           animate={{ opacity: 1, y: 0 }}
                           exit={{ opacity: 0, y: 6 }}
                           transition={{ duration: 0.2, ease: 'easeOut' }}
-                          className="relative overflow-hidden w-full flex items-center gap-3 px-4 py-3 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition-all text-left group"
+                          className="studio-card studio-card-clip relative overflow-hidden w-full flex items-center gap-3 px-4 py-3 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition-all text-left group"
                         >
                           {isGeneratingAudioPodcast && <AutoFluid tau={30000} />}
                           {/* Clickable main area */}
@@ -4723,7 +4666,7 @@ export default function App() {
                           animate={{ opacity: 1, y: 0 }}
                           exit={{ opacity: 0, y: 6 }}
                           transition={{ duration: 0.2, ease: 'easeOut' }}
-                          className="relative overflow-hidden w-full flex items-center gap-3 px-4 py-3 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition-all text-left group"
+                          className="studio-card studio-card-clip relative overflow-hidden w-full flex items-center gap-3 px-4 py-3 bg-white dark:bg-slate-800 rounded-xl border border-slate-200 dark:border-slate-700 shadow-sm hover:shadow-md transition-all text-left group"
                         >
                           {/* Fluid fill: 0→90% across slides, 90% while combining */}
                           {isGeneratingVisualPodcast && (() => {

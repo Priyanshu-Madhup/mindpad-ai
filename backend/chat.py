@@ -12,9 +12,9 @@ from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, JSONResponse
 from pydantic import BaseModel
-from groq import Groq
-from llm import llm_complete, generate_image_bytes, synthesize_wav
-from storage import refresh_storage_used
+from llm import llm_complete, generate_image_bytes, synthesize_wav, transcribe_audio as stt_transcribe
+from storage import refresh_storage_used, discard_replaced_file
+import r2
 from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient
 from jose import jwt as jose_jwt, JWTError
@@ -104,7 +104,6 @@ from support_chat import router as support_chat_router
 app.include_router(support_chat_router)
 
 # ── Clients ────────────────────────────────────────────────────────────────────
-groq_sync = Groq(api_key=os.environ.get("GROQ_API_KEY"))  # Whisper transcription only; all LLM calls go through llm.py (OpenRouter)
 SERPER_API_KEY = os.environ.get("SERPER_API_KEY", "")
 
 mongo_client = AsyncIOMotorClient(os.environ.get("MONGODB_URI"))
@@ -212,7 +211,7 @@ WELCOME_HTML = """\
               </td>
               <td valign="top">
                 <p style="margin:0 0 3px;font-size:14px;font-weight:700;color:#0D1B2A;">Voice Input &amp; Text-to-Speech</p>
-                <p style="margin:0;font-size:13px;color:#64748b;line-height:1.65;">Dictate queries with Whisper transcription and receive spoken responses via Orpheus TTS.</p>
+                <p style="margin:0;font-size:13px;color:#64748b;line-height:1.65;">Dictate queries by voice and receive spoken responses.</p>
               </td>
             </tr>
           </table>
@@ -469,7 +468,7 @@ async def health():
 async def clerk_webhook(request: Request):
     """
     Receives Clerk webhook events signed with Svix.
-    On user.deleted: purges all notebooks, pdf_docs, users_meta, and Pinecone vectors.
+    On user.deleted: purges all notebooks, pdf_docs, users_meta, Pinecone vectors and R2 files.
     """
     from svix.webhooks import Webhook, WebhookVerificationError
 
@@ -499,6 +498,8 @@ async def clerk_webhook(request: Request):
             await users_meta_col.delete_many({"user_id": user_id})
             # Delete pdf_docs + Pinecone namespace
             await cleanup_user_all_data(user_id)
+            # Delete the user's whole folder in Cloudflare R2
+            await r2.delete_user_folder(user_id)
             # Delete Notion OAuth tokens
             await cleanup_notion_connection(user_id)
             print(
@@ -513,7 +514,7 @@ async def clerk_webhook(request: Request):
 # ── Text-to-Speech ─────────────────────────────────────────────────────────────
 @app.post("/tts")
 async def text_to_speech(body: SpeechRequest, authorization: Optional[str] = Header(None)):
-    """Convert text to speech using Kokoro-82M via OpenRouter. Returns base64 WAV data URL."""
+    """Convert text to speech using the TTS model via OpenRouter. Returns base64 WAV data URL."""
     await get_current_user(authorization)  # auth check only
 
     text = body.text.strip()
@@ -915,18 +916,22 @@ async def save_insight_canvas_url(
     body: InsightCanvasUrlUpdate,
     authorization: Optional[str] = Header(None),
 ):
-    """Persist the Firebase Storage URL for this notebook's Insight Canvas infographic."""
+    """Persist the R2 URL for this notebook's Insight Canvas infographic."""
     user_id, _ = await get_current_user(authorization)
     try:
         oid = ObjectId(notebook_id)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid notebook ID")
+    if not r2.url_belongs_to(body.url, user_id):
+        raise HTTPException(status_code=400, detail="URL is not inside your storage folder")
+    previous = await notebooks_col.find_one({"_id": oid, "user_id": user_id}, {"insight_canvas_url": 1})
     update: dict = {"$set": {"insight_canvas_url": body.url, "updated_at": datetime.now(timezone.utc)}}
     if body.size is not None:
         update["$set"]["insight_canvas_size"] = max(body.size, 0)
     else:
         update["$unset"] = {"insight_canvas_size": ""}   # unknown → storage tracker backfills once
     await notebooks_col.update_one({"_id": oid, "user_id": user_id}, update)
+    await discard_replaced_file((previous or {}).get("insight_canvas_url", ""), body.url)
     await refresh_storage_used(user_id)
     return {"status": "ok"}
 
@@ -1013,23 +1018,25 @@ async def save_quiz_data(
 @app.delete("/notebooks/{notebook_id}")
 async def delete_notebook(notebook_id: str, authorization: Optional[str] = Header(None)):
     """Delete a notebook, its chat history, associated pdf_docs rows,
-    and orphaned Pinecone vectors.  Returns firebase_pdf_urls for the frontend
-    to clean up Firebase Storage."""
+    and the notebook's files in Cloudflare R2 (PDFs, insight canvas, audio / visual podcast)."""
     user_id, _ = await get_current_user(authorization)
     try:
         oid = ObjectId(notebook_id)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid notebook ID")
 
-    # 1. Cascade-clean PDFs: collect firebase URLs, delete orphaned Pinecone vectors,
+    # 1. Cascade-clean PDFs: delete their R2 files, keep Pinecone vectors for dedup reuse,
     #    delete all pdf_docs rows for this notebook
-    firebase_urls = await cleanup_notebook_pdfs(notebook_id, user_id)
+    await cleanup_notebook_pdfs(notebook_id, user_id)
+
+    # 1b. Delete the notebook's insight canvas / audio podcast / visual podcast from R2
+    await r2.delete_notebook_files(user_id, notebook_id)
 
     # 2. Delete the notebook document itself (chat history etc.)
     await notebooks_col.delete_one({"_id": oid, "user_id": user_id})
     await refresh_storage_used(user_id)
 
-    return {"status": "deleted", "firebase_pdf_urls": firebase_urls}
+    return {"status": "deleted"}
 
 
 # ─── Chat History per Notebook ────────────────────────────────────────────────
@@ -1048,32 +1055,23 @@ async def get_history(notebook_id: str, authorization: Optional[str] = Header(No
     return {"messages": []}
 
 
-# ─── Speech-to-Text (Whisper) ─────────────────────────────────────────────────
+# ─── Speech-to-Text ─────────────────────────────────────────────────
 
 @app.post("/transcribe")
 async def transcribe_audio(
     audio: UploadFile = File(...),
     authorization: Optional[str] = Header(None),
 ):
-    """Transcribe uploaded audio using Groq Whisper large-v3-turbo."""
+    """Transcribe uploaded audio with the OpenRouter STT model (OPENROUTER_STT_MODEL)."""
     await get_current_user(authorization)  # auth check only
     audio_bytes = await audio.read()
     filename = audio.filename or "recording.webm"
 
-    def _transcribe():
-        transcription = groq_sync.audio.transcriptions.create(
-            file=(filename, audio_bytes),
-            model="whisper-large-v3-turbo",
-            temperature=0,
-            response_format="verbose_json",
-        )
-        return transcription.text
-
     try:
-        text = await asyncio.to_thread(_transcribe)
+        text = await stt_transcribe(audio_bytes, filename)
         return {"text": text}
     except Exception as e:
-        print(f"[Whisper error] {e}")
+        print(f"[STT error] {e}")
         raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
 
 
@@ -1360,7 +1358,7 @@ async def chat(request: ChatRequest, authorization: Optional[str] = Header(None)
                         "Do NOT give a short or summarised answer.]"
                     )
 
-        # Qwen 3.7 Flash handles both text and vision. Research Mode gets a larger
+        # the shared LLM handles both text and vision. Research Mode gets a larger
         # output budget and keeps reasoning on; everything else runs with it off.
         output_tokens = 2500 if (request.research_mode and not request.image_base64) else 1500
         extra = {"extra_body": {"reasoning": {"enabled": True}}} if request.research_mode else {}
@@ -1411,9 +1409,9 @@ async def generate_insight_canvas(
     """
     Generate an AI infographic from selected PDFs.
     1. Retrieves top-5 RAG chunks (research mode) with a predefined summary query.
-    2. Feeds retrieved context to Qwen (text) to craft a detailed infographic prompt.
+    2. Feeds retrieved context to the LLM (text) to craft a detailed infographic prompt.
     3. Uses the OpenRouter image model to generate the infographic.
-    Returns base64 data URL for the frontend to upload to Firebase.
+    Returns base64 data URL; the frontend uploads it through POST /storage/upload (R2).
     """
     user_id, _ = await get_current_user(authorization)
 
@@ -1444,7 +1442,7 @@ async def generate_insight_canvas(
 
     print(f"[InsightCanvas] Retrieved {len(rag_context)} chars of context for user {user_id[:8]}…")
 
-    # Step 2 — Use Qwen to craft a detailed infographic image prompt
+    # Step 2 — Use the LLM to craft a detailed infographic image prompt
     async def _generate_image_prompt():
         prompt_response = await llm_complete(
             max_tokens=2048,

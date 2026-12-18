@@ -365,7 +365,6 @@ async def create_order(
 def _build_upgrade_email_html(plan_id: str, plan_name: str, expires_at: datetime) -> str:
     """Build a branded Mindpad AI plan upgrade confirmation email."""
     expire_str = expires_at.strftime("%B %d, %Y")
-    color     = "#0D1B2A" if plan_id == "pro" else "#92400E"
     badge_bg  = "#0D1B2A" if plan_id == "pro" else "#FEF3C7"
     badge_fg  = "#FFFFFF" if plan_id == "pro" else "#92400E"
     storage   = PLAN_STORAGE_MB.get(plan_id, 50)

@@ -2,12 +2,12 @@
  * VisualPodcastModal
  *
  * Config screen  — collect numSlides / styleNotes, call onGenerate, close.
- * Result screen  — play video (Firebase URL), download.
- * Generation lives in App.jsx; backend uploads to Firebase and returns URL.
+ * Result screen  — play video (R2 URL), download.
+ * Generation lives in App.jsx; the backend stores the video in R2 and returns its URL.
  *
  * Props:
  *   result       { url, slides, topic } | null   — fresh generation result
- *   existingUrl  string | null                   — previously saved Firebase URL
+ *   existingUrl  string | null                   — previously saved video URL
  *   notebookId   string
  *   onClose      function
  *   onGenerate   function(numSlides, styleNotes)
@@ -41,7 +41,7 @@ export default function VisualPodcastModal({
   const [expanded, setExpanded]     = useState(null);
   const [loadedUrl, setLoadedUrl]   = useState(null); // video URL that has its first frame ready
 
-  // When a fresh result arrives, use its Firebase URL directly
+  // When a fresh result arrives, use its URL directly
   useEffect(() => {
     if (!result?.url) return;
     setVideoUrl(result.url);
@@ -54,7 +54,7 @@ export default function VisualPodcastModal({
   // Close modal and hand generation off to App.jsx
   const handleGenerate = () => { onGenerate?.(numSlides, styleNotes); onClose(); };
 
-  // Download — open Firebase URL in new tab
+  // Download — open the video URL in a new tab
   const download = () => {
     const url = videoUrl || existingUrl;
     if (url) window.open(url, '_blank');
