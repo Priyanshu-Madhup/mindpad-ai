@@ -76,6 +76,7 @@ import AudioPodcastModal from './AudioPodcastModal.jsx';
 import QuizModal from './QuizModal.jsx';
 import MindSpeakModal, { MS_LINE_MS, MS_POINT_MS, MS_ORB_SHRINK_MS } from './MindSpeakModal.jsx';
 import PreferencesModal from './PreferencesModal.jsx';
+import { DialogHost, notify, confirmDialog } from './Dialogs.jsx';
 import CouponManagerModal from './CouponManagerModal.jsx';
 import PricingModal from './PricingModal.jsx';
 import PaymentPage from './PaymentPage.jsx';
@@ -270,6 +271,7 @@ export default function App() {
   const [showSourceModal, setShowSourceModal] = useState(false);
   const [sourceModalTargetId, setSourceModalTargetId] = useState(null);
   const [showUrlInput, setShowUrlInput] = useState(false);
+  const [sourceUrl, setSourceUrl] = useState('');
 
   // ── Insight Canvas ──────────────────────────────────────────────────────────
   const [isGeneratingInsight, setIsGeneratingInsight] = useState(false);
@@ -558,11 +560,11 @@ export default function App() {
       } else {
         const err = await res.json().catch(() => ({}));
         console.error('[Notion connect]', res.status, err);
-        alert(`Could not start Notion connection: ${err.detail || res.status}`);
+        notify(`Could not start Notion connection: ${err.detail || res.status}`);
       }
     } catch (err) {
       console.error('[Notion connect]', err);
-      alert(`Could not reach the server to connect Notion: ${err.message}`);
+      notify(`Could not reach the server to connect Notion: ${err.message}`);
     }
   };
 
@@ -697,7 +699,7 @@ export default function App() {
 
   const broadcastEmail = async () => {
     if (!newNotifTitle.trim() || !newNotifMessage.trim()) return;
-    if (!window.confirm(`Send email to ALL users?\nSubject: ${newNotifTitle.trim()}`)) return;
+    if (!(await confirmDialog({ title: 'Send email to all users?', message: `Subject: ${newNotifTitle.trim()}`, confirmText: 'Send to everyone' }))) return;
     setSendingBroadcast(true);
     try {
       const token = await getToken();
@@ -708,9 +710,9 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Failed');
-      alert(`✅ Email sent to ${data.recipients} recipient(s).`);
+      notify(`✅ Email sent to ${data.recipients} recipient(s).`);
     } catch (err) {
-      alert(`❌ Broadcast failed: ${err.message}`);
+      notify(`❌ Broadcast failed: ${err.message}`);
     } finally {
       setSendingBroadcast(false);
     }
@@ -844,7 +846,7 @@ export default function App() {
       setIsRecording(true);
     } catch (err) {
       console.error('[Mic]', err);
-      alert('Microphone access denied. Please allow microphone in browser settings.');
+      notify('Microphone access denied. Please allow microphone in browser settings.');
     }
   };
 
@@ -1015,26 +1017,38 @@ export default function App() {
     }
   };
 
-  const uploadPdfToNotebook = async (notebookId, file) => {
+  // Adds a source to a notebook: a PDF or audio file (`file`) or a website (`url`).
+  const uploadPdfToNotebook = async (notebookId, file, url = '') => {
     setUploadingPdf(true);
     let uploaded = null;
+    const isAudio = !!file && /\.(mp3|wav|m4a|ogg|flac|aac)$/i.test(file.name);
+    const label = url ? 'Website' : isAudio ? 'Audio' : 'PDF';
     try {
       const token = await getToken();
       if (!token) return null;
-      const form = new FormData();
-      form.append('file', file);
-      const res = await fetch(`${BACKEND_URL}/upload-pdf`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'X-Notebook-Id': notebookId,
-          ...(isMultimediaRetrieval ? { 'X-Multimedia-Retrieval': 'true' } : {}),
-        },
-        body: form,
-      });
+      let res;
+      if (url) {
+        res = await fetch(`${BACKEND_URL}/upload-url`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'X-Notebook-Id': notebookId, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url }),
+        });
+      } else {
+        const form = new FormData();
+        form.append('file', file);
+        res = await fetch(`${BACKEND_URL}/${isAudio ? 'upload-audio' : 'upload-pdf'}`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'X-Notebook-Id': notebookId,
+            ...(!isAudio && isMultimediaRetrieval ? { 'X-Multimedia-Retrieval': 'true' } : {}),
+          },
+          body: form,
+        });
+      }
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        alert(`PDF upload failed: ${err.detail || res.status}`);
+        notify(`${label} upload failed: ${err.detail || res.status}`);
         return null;
       }
       const pdf = await res.json();
@@ -1048,7 +1062,9 @@ export default function App() {
       // ── Store the raw PDF in Cloudflare R2 (users/{user}/pdfs/{doc_id}/) ────
       // Skip only if the backend reused vectors AND a valid URL already exists.
       // If pdf_url is empty (dedup anchor after notebook deletion), upload the file again.
-      if (pdf.reused && pdf.pdf_url) {
+      if (url || isAudio) {
+        // Websites and audio are stored as indexed text only — no raw file kept in R2.
+      } else if (pdf.reused && pdf.pdf_url) {
         console.log('[Storage] Skipping upload — PDF already indexed & stored (reused vectors).');
       } else if (pdf.doc_id) {
         // Run in background so it doesn't block the summary display
@@ -1064,12 +1080,45 @@ export default function App() {
       }
       // ───────────────────────────────────────────────────────────────────────
     } catch (err) {
-      console.error('[PDF upload]', err);
-      alert('PDF upload failed. Check backend logs.');
+      console.error('[Source upload]', err);
+      notify(`${label} upload failed. Check backend logs.`);
     } finally {
       setUploadingPdf(false);
     }
     return uploaded;
+  };
+
+  // After a source is added: auto-rename the notebook from the AI-suggested name and
+  // reload history so the new summary appears immediately.
+  const finishSourceUpload = async (targetId, result) => {
+    if (result?.suggested_name && targetId) {
+      const newName = result.suggested_name;
+      setNotebooks(prev => prev.map(n => n.id === targetId ? { ...n, name: newName } : n));
+      try {
+        const token = await getToken();
+        if (token) {
+          await fetch(`${BACKEND_URL}/notebooks/${targetId}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ name: newName }),
+          });
+        }
+      } catch (err) {
+        console.error('[Auto-rename notebook]', err);
+      }
+    }
+    if (targetId === activeNotebookId) await loadHistory(targetId);
+  };
+
+  const submitSourceUrl = async () => {
+    const url = sourceUrl.trim();
+    const targetId = sourceModalTargetId;
+    if (!url || !targetId) return;
+    setShowSourceModal(false);
+    setShowUrlInput(false);
+    setSourceUrl('');
+    const result = await uploadPdfToNotebook(targetId, null, url);
+    await finishSourceUpload(targetId, result);
   };
 
   const deletePdf = async (notebookId, docId, e) => {
@@ -1106,7 +1155,7 @@ export default function App() {
 
   const deleteNotebook = async (id, e) => {
     e.stopPropagation();
-    if (!window.confirm('Delete this notebook and all its chats?')) return;
+    if (!(await confirmDialog({ title: 'Delete this notebook?', message: 'The notebook and all its chats will be permanently deleted. This cannot be undone.', confirmText: 'Delete', danger: true }))) return;
     try {
       const token = await getToken();
       if (!token) return;
@@ -1558,7 +1607,7 @@ export default function App() {
       .filter(Boolean);
 
     if (selectedPdfIds.length === 0) {
-      alert('Please select at least one PDF source in the left sidebar to generate an Insight Canvas.');
+      notify('Please select at least one PDF source in the left sidebar to generate an Insight Canvas.');
       return;
     }
 
@@ -1607,7 +1656,7 @@ export default function App() {
       }).catch(e => console.warn('[Insight Canvas] Failed to persist URL:', e));
     } catch (err) {
       console.error('[Insight Canvas]', err);
-      alert(`Insight Canvas generation failed: ${err.message}`);
+      notify(`Insight Canvas generation failed: ${err.message}`);
     } finally {
       setIsGeneratingInsight(false);
     }
@@ -1622,7 +1671,7 @@ export default function App() {
       .filter(Boolean);
 
     if (selectedPdfIds.length === 0) {
-      alert('Please select at least one PDF source in the left sidebar to generate a Mind Map.');
+      notify('Please select at least one PDF source in the left sidebar to generate a Mind Map.');
       return;
     }
 
@@ -1654,7 +1703,7 @@ export default function App() {
       }).catch(e => console.warn('[MindMap] Failed to persist:', e));
     } catch (err) {
       console.error('[MindMap]', err);
-      alert(`Mind Map generation failed: ${err.message}`);
+      notify(`Mind Map generation failed: ${err.message}`);
     } finally {
       setIsGeneratingMindMap(false);
     }
@@ -1709,7 +1758,7 @@ export default function App() {
       }).catch(e => console.warn('[VideoSuggestions] Failed to persist:', e));
     } catch (err) {
       console.error('[VideoSuggestions]', err);
-      alert(`Video Suggestions failed: ${err.message}`);
+      notify(`Video Suggestions failed: ${err.message}`);
     } finally {
       setIsGeneratingVideos(false);
     }
@@ -1760,7 +1809,7 @@ export default function App() {
 
     } catch (err) {
       console.error('[Flashcards]', err);
-      alert(`Flashcards generation failed: ${err.message}`);
+      notify(`Flashcards generation failed: ${err.message}`);
     } finally {
       setIsGeneratingFlashcards(false);
     }
@@ -1824,7 +1873,7 @@ export default function App() {
 
     } catch (err) {
       console.error('[Quiz]', err);
-      alert(`Quiz generation failed: ${err.message}`);
+      notify(`Quiz generation failed: ${err.message}`);
     } finally {
       setIsGeneratingQuiz(false);
     }
@@ -1967,7 +2016,7 @@ export default function App() {
       })();
     } catch (err) {
       console.error('[VisualPodcast]', err);
-      alert(`Visual Podcast generation failed: ${err.message}`);
+      notify(`Visual Podcast generation failed: ${err.message}`);
     } finally {
       setIsGeneratingVisualPodcast(false);
       setVisualPodcastProgress(prev => { const n = { ...prev }; delete n[notebookId]; return n; });
@@ -2043,7 +2092,7 @@ export default function App() {
       })();
     } catch (err) {
       console.error('[AudioPodcast]', err);
-      alert(`Audio Podcast generation failed: ${err.message}`);
+      notify(`Audio Podcast generation failed: ${err.message}`);
     } finally {
       setIsGeneratingAudioPodcast(false);
     }
@@ -2191,7 +2240,7 @@ export default function App() {
                     Add a source
                   </h2>
                   <p className="text-sm text-slate-500 dark:text-slate-400 mt-1.5">
-                    Upload a file to your notebook — Midy AI will index it for chat.
+                    Upload a PDF or MP3, or add a website — Midy AI will index it for chat.
                   </p>
                 </div>
                 <button
@@ -2215,11 +2264,20 @@ export default function App() {
                     <Link className="w-4 h-4 text-slate-400 shrink-0" />
                     <input
                       type="url"
+                      value={sourceUrl}
+                      onChange={e => setSourceUrl(e.target.value)}
+                      onKeyDown={e => { if (e.key === 'Enter') submitSourceUrl(); }}
                       placeholder="Paste a website URL…"
                       className="flex-1 bg-transparent text-sm text-slate-700 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-slate-500 outline-none"
                       autoFocus
                     />
-                    <span className="text-[10px] font-bold text-slate-400 dark:text-slate-500 uppercase tracking-wider shrink-0">Coming&nbsp;soon</span>
+                    <button
+                      onClick={submitSourceUrl}
+                      disabled={!sourceUrl.trim()}
+                      className="px-4 py-1.5 rounded-full bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold hover:opacity-90 active:scale-95 transition-all disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+                    >
+                      Add
+                    </button>
                   </div>
                 </motion.div>
               )}
@@ -2240,7 +2298,7 @@ export default function App() {
                   </div>
                   <div className="text-center space-y-1">
                     <p className="text-sm font-bold text-slate-700 dark:text-slate-200">Drop your file here</p>
-                    <p className="text-xs text-slate-400 dark:text-slate-500">or click to browse &mdash; PDF supported</p>
+                    <p className="text-xs text-slate-400 dark:text-slate-500">or click to browse &mdash; PDF and MP3 supported</p>
                   </div>
                 </div>
               </div>
@@ -2260,15 +2318,18 @@ export default function App() {
                   <FileText className="w-3.5 h-3.5" />
                   Upload PDF
                 </button>
-                {/* MP3 — disabled */}
+                {/* MP3 — transcribed, then indexed */}
                 <button
-                  disabled
-                  className="flex items-center gap-2 px-5 py-2.5 rounded-full border border-slate-200 dark:border-slate-700 text-slate-400 dark:text-slate-500 text-xs font-bold cursor-not-allowed opacity-50"
-                  title="Coming soon"
+                  onClick={() => {
+                    setShowSourceModal(false);
+                    setShowUrlInput(false);
+                    pdfUploadTargetRef.current = sourceModalTargetId;
+                    pdfInputRef.current?.click();
+                  }}
+                  className="flex items-center gap-2 px-5 py-2.5 rounded-full border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-slate-400 dark:hover:border-slate-500 text-xs font-bold transition-all"
                 >
                   <Podcast className="w-3.5 h-3.5" />
                   MP3
-                  <span className="ml-1 text-[9px] font-bold uppercase tracking-wider opacity-70">Soon</span>
                 </button>
                 {/* Notion — import page as source */}
                 {notionStatus?.connected && (
@@ -2297,7 +2358,6 @@ export default function App() {
                 >
                   <Globe className="w-3.5 h-3.5" />
                   Website
-                  <span className="ml-1 text-[9px] font-bold uppercase tracking-wider opacity-70">Soon</span>
                 </button>
               </div>
             </motion.div>
@@ -2777,6 +2837,8 @@ export default function App() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      <DialogHost />
 
       {/* ── Notion toast notification ─────────────────────────────────────────── */}
       <AnimatePresence>
@@ -3341,7 +3403,7 @@ export default function App() {
                 <input
                   ref={pdfInputRef}
                   type="file"
-                  accept=".pdf,application/pdf"
+                  accept=".pdf,application/pdf,.mp3,.wav,.m4a,.ogg,.flac,.aac,audio/*"
                   multiple
                   className="hidden"
                   onChange={async (e) => {
@@ -3351,37 +3413,7 @@ export default function App() {
                     e.target.value = ''; // reset immediately
                     for (const f of files) {
                       const result = await uploadPdfToNotebook(targetId, f);
-
-                      // ── Auto-rename notebook from LLM-suggested name ────────────
-                      if (result?.suggested_name && targetId) {
-                        const newName = result.suggested_name;
-                        // Update sidebar instantly
-                        setNotebooks(prev =>
-                          prev.map(n => n.id === targetId ? { ...n, name: newName } : n)
-                        );
-                        // Persist to MongoDB via the existing PATCH endpoint
-                        try {
-                          const token = await getToken();
-                          if (token) {
-                            await fetch(`${BACKEND_URL}/notebooks/${targetId}`, {
-                              method: 'PATCH',
-                              headers: {
-                                'Content-Type': 'application/json',
-                                Authorization: `Bearer ${token}`,
-                              },
-                              body: JSON.stringify({ name: newName }),
-                            });
-                          }
-                        } catch (err) {
-                          console.error('[Auto-rename notebook]', err);
-                        }
-                      }
-
-                      // Reload history from MongoDB so the summary always appears
-                      // immediately — fixes the need-to-refresh bug for reused/dedup PDFs.
-                      if (targetId === activeNotebookId) {
-                        await loadHistory(targetId);
-                      }
+                      await finishSourceUpload(targetId, result);
                     }
                   }}
                 />
@@ -4029,7 +4061,7 @@ export default function App() {
                 // PDF → upload via the same pipeline used by the sidebar Sources button
                 if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
                   if (!activeNotebookId) {
-                    alert('Please select or create a notebook first.');
+                    notify('Please select or create a notebook first.');
                     return;
                   }
                   // If PDFs for this notebook haven't been loaded yet, initialise the list

@@ -24,6 +24,7 @@ from typing import List, Optional, Tuple
 from datetime import datetime, timezone
 
 import httpx
+import scrapedo
 from dotenv import load_dotenv
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
@@ -90,8 +91,14 @@ async def scrape_url_firecrawl(url: str) -> str:
     Scrape *url* using the Firecrawl REST API (not the SDK, to stay async).
     Returns the scraped markdown, or empty string on error.
     """
+    # Prefer Scrape.do when configured; fall back to Firecrawl if it returns nothing.
+    if scrapedo.is_configured():
+        md = await scrapedo.scrape_markdown(url, timeout=SCRAPER_PAGE_TIMEOUT * 2)
+        if md:
+            print(f"[DeepResearch] Scrape.do: {len(md)} chars from {url[:60]}")
+            return md
     if not FIRECRAWL_API_KEY:
-        print("[DeepResearch] FIRECRAWL_API_KEY not set — scraping skipped.")
+        print("[DeepResearch] No scraper available (Scrape.do empty, FIRECRAWL_API_KEY not set).")
         return ""
     try:
         payload = {
