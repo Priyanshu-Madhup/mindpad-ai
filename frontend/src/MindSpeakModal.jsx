@@ -598,8 +598,11 @@ export default function MindSpeakModal({ notebookId, getToken, pdfIds = [], lang
   const lastUser = [...messages].reverse().find((m) => m.role === 'user');
   const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
   let caption = '';
-  if (phase === 'speaking' || (phase === 'thinking' && lastAssistant?.live)) caption = lastAssistant?.content || '';
-  else if (phase === 'thinking') caption = lastUser?.content || '';
+  // The current turn is "live" once its transcript has arrived (user line + live reply placeholder).
+  // Before that, lastUser is still the PREVIOUS question, so never show it — show a neutral status.
+  if (phase === 'speaking' || (phase === 'thinking' && lastAssistant?.live)) {
+    caption = lastAssistant?.content || (lastAssistant?.live ? lastUser?.content || '' : '');
+  } else if (phase === 'thinking') caption = 'Thinking…';
   else if (notice) caption = notice;
   else if (phase === 'listening') caption = messages.length ? 'Go ahead — I’m listening.' : 'Say something to begin.';
   else if (phase === 'error') caption = notice;
