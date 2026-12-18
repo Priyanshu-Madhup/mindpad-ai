@@ -1017,6 +1017,13 @@ export default function App() {
     }
   };
 
+  // The welcome dashboard doesn't scroll, so a leftover scroll offset from the previous
+  // chat would leave it cut off at the top. Reset to the top whenever it is shown.
+  const showingWelcome = !historyLoading && chatHistory.length === 0 && !uploadingPdf;
+  useEffect(() => {
+    if (showingWelcome && chatScrollRef.current) chatScrollRef.current.scrollTop = 0;
+  }, [showingWelcome, activeNotebookId]);
+
   // Adds a source to a notebook: a PDF or audio file (`file`) or a website (`url`).
   const uploadPdfToNotebook = async (notebookId, file, url = '') => {
     setUploadingPdf(true);
@@ -1262,7 +1269,10 @@ export default function App() {
   // During streaming we scroll the container directly (instant) so repeated
   // smooth-scroll animations don't fight each other and create a wobble.
   useEffect(() => {
-    if (isStreaming) {
+    if (chatHistory.length === 0) {
+      // Empty chat = welcome dashboard (no scrolling) — never scroll it to the bottom spacer.
+      if (chatScrollRef.current) chatScrollRef.current.scrollTop = 0;
+    } else if (isStreaming) {
       const el = chatScrollRef.current;
       if (el) el.scrollTop = el.scrollHeight;
     } else {
@@ -4073,7 +4083,7 @@ export default function App() {
 
 
               {/* Spacer so the last message can scroll clear of the floating input */}
-              <div ref={chatEndRef} className="h-40 md:h-48" />
+              <div ref={chatEndRef} className={chatHistory.length === 0 && !uploadingPdf ? 'h-0' : 'h-40 md:h-48'} />
             </div>
           </div>
 
