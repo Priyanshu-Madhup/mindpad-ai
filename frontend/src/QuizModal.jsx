@@ -11,6 +11,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
+import { notify, confirmDialog } from './Dialogs.jsx';
 import {
   X, HelpCircle, ChevronRight, ChevronLeft, Loader2,
   CheckCircle2, Lightbulb, RefreshCw,
@@ -426,7 +427,7 @@ export default function QuizModal({
       setIsRecording(true);
     } catch (err) {
       console.error('[Quiz Mic]', err);
-      alert('Microphone access denied. Please allow microphone in your browser settings.');
+      notify('Microphone access denied. Please allow microphone in your browser settings.');
     }
   };
 
@@ -493,7 +494,7 @@ export default function QuizModal({
       onEvaluationSave?.(currentQ, data);
     } catch (err) {
       console.error('[Quiz evaluate]', err);
-      alert(`Evaluation failed: ${err.message}`);
+      notify(`Evaluation failed: ${err.message}`);
     } finally {
       setIsEvaluating(false);
     }
@@ -785,8 +786,8 @@ export default function QuizModal({
                 {/* Delete quiz */}
                 {onDelete && (
                   <button
-                    onClick={() => {
-                      if (window.confirm('Delete this quiz? Your answers will be lost.')) onDelete();
+                    onClick={async () => {
+                      if (await confirmDialog({ title: 'Delete this quiz?', message: 'Your answers will be lost.', confirmText: 'Delete', danger: true })) onDelete();
                     }}
                     title="Delete quiz"
                     className="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors"

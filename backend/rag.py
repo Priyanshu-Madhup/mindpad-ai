@@ -24,13 +24,20 @@ import asyncio
 import io
 import base64
 import hashlib
+import ipaddress
+import socket
+from html.parser import HTMLParser
+from urllib.parse import urlparse, urljoin
 from typing import List, Optional
 from datetime import datetime, timezone
 
 import tiktoken
 from bson import ObjectId
 from fastapi import APIRouter, UploadFile, File, Header, HTTPException
-from llm import llm_complete
+import httpx
+import scrapedo
+from pydantic import BaseModel
+from llm import llm_complete, transcribe_audio
 from storage import refresh_storage_used
 import r2
 from pinecone import Pinecone, ServerlessSpec
@@ -410,6 +417,36 @@ async def upload_pdf(
     pdf_bytes = await file.read()
     filename = file.filename or "document.pdf"
 
+    async def _extract_pdf_text() -> str:
+        try:
+            import PyPDF2
+            reader = PyPDF2.PdfReader(io.BytesIO(pdf_bytes))
+            return "\n".join(page.extract_text() or "" for page in reader.pages)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"PDF read error: {exc}")
+
+    return await _ingest_document(
+        user_id, notebook_id, filename, pdf_bytes, _extract_pdf_text, kind="pdf",
+        multimedia_enabled=(x_multimedia_retrieval or "").lower() in ("true", "1", "yes"),
+    )
+
+
+async def _ingest_document(
+    user_id: str,
+    notebook_id: str,
+    filename: str,
+    pdf_bytes: bytes,
+    extract_text,
+    kind: str = "pdf",
+    multimedia_enabled: bool = False,
+    source_url: str = "",
+):
+    """
+    Shared ingestion pipeline for every source type (pdf | audio | website).
+    `pdf_bytes` is the raw source (used for the size, dedup hash and image
+    extraction); `extract_text` is an async callable that returns its text and is
+    only awaited when the source has not been indexed before.
+    """
     # ── Storage cap check ──────────────────────────────────────────────────────
     # Read user's plan-based storage limit (default 50 MB for free)
     _users_meta_col = _db["users_meta"]
@@ -476,6 +513,8 @@ async def upload_pdf(
             "summary":          orig_summary,
             "pdf_url": orig_pdf_url,
             "pdf_hash":         pdf_hash,
+            "source_type":      kind,
+            "source_url":       source_url,
             "reused_from":      existing_doc["_id"],  # audit trail
         }
         await pdf_docs_col.insert_one(new_meta)
@@ -512,23 +551,20 @@ async def upload_pdf(
             "suggested_name":   orig_name,
             "pdf_url": orig_pdf_url,
             "reused":           True,   # ← tells frontend to skip the file re-upload
+            "source_type":      kind,
         }
     # ── End fast path ─────────────────────────────────────────────────────────
 
     # ── 1. Extract text ────────────────────────────────────────────────────────
-    try:
-        import PyPDF2
-        reader = PyPDF2.PdfReader(io.BytesIO(pdf_bytes))
-        full_text = "\n".join(
-            page.extract_text() or "" for page in reader.pages
-        ).strip()
-    except Exception as exc:
-        raise HTTPException(status_code=422, detail=f"PDF read error: {exc}")
-
+    full_text = ((await extract_text()) or "").strip()
     if not full_text:
         raise HTTPException(
             status_code=422,
-            detail="No extractable text found. The PDF may be scanned or image-only.",
+            detail={
+                "pdf": "No extractable text found. The PDF may be scanned or image-only.",
+                "audio": "No speech could be transcribed from this audio file.",
+                "website": "No readable text could be extracted from this page.",
+            }.get(kind, "No extractable text found."),
         )
 
     # ── 2. Count tokens ────────────────────────────────────────────────────────
@@ -606,12 +642,13 @@ async def upload_pdf(
         "summary":          "",   # placeholder — filled in step 8
         "pdf_url": "",   # placeholder — set by POST /storage/upload after the file is stored in R2
         "pdf_hash":         pdf_hash,  # for deduplication on future uploads
+        "source_type":      kind,
+        "source_url":       source_url,
     })
 
     # ── 8a. Multimedia retrieval: extract images, describe with Llama 4 Scout,
     #          embed descriptions, upsert into same Pinecone namespace ─────────
-    multimedia_enabled = (x_multimedia_retrieval or "").lower() in ("true", "1", "yes")
-    if multimedia_enabled:
+    if multimedia_enabled and kind == "pdf":
         img_count = await extract_and_index_images(
             pdf_bytes, doc_id, user_id, notebook_id, filename
         )
@@ -669,7 +706,175 @@ async def upload_pdf(
         "summary":          summary,        # returned to frontend for immediate display
         "suggested_name":   suggested_name, # parsed from same LLM response — no race condition
         "reused":           False,
+        "source_type":      kind,
     }
+
+
+# ── POST /upload-audio  &  POST /upload-url ────────────────────────────────────
+# Audio files (mp3 …) are transcribed and websites are fetched + reduced to text;
+# both then go through the same chunk → embed → Pinecone → summary pipeline as PDFs.
+_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".webm", ".aac"}
+_MAX_AUDIO_BYTES = 25 * 1024 * 1024
+_MAX_PAGE_BYTES = 5 * 1024 * 1024
+
+
+class _UrlBody(BaseModel):
+    url: str
+
+
+class _PageText(HTMLParser):
+    """Collects the visible text and <title> of an HTML page."""
+    _SKIP = {"script", "style", "noscript", "svg", "template", "iframe", "head"}
+    _BLOCK = {"p", "div", "br", "li", "tr", "section", "article", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "blockquote"}
+
+    def __init__(self):
+        super().__init__()
+        self.title = ""
+        self._in_title = False
+        self._skip_depth = 0
+        self.parts: List[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "title":
+            self._in_title = True
+        elif tag in self._SKIP and tag != "head":
+            self._skip_depth += 1
+        elif tag in self._BLOCK:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self._in_title = False
+        elif tag in self._SKIP and tag != "head":
+            self._skip_depth = max(0, self._skip_depth - 1)
+        elif tag in self._BLOCK:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
+        elif self._skip_depth == 0 and data.strip():
+            self.parts.append(data.strip() + " ")
+
+    def text(self) -> str:
+        import re
+        t = "".join(self.parts)
+        return re.sub(r"\n\s*\n+", "\n\n", re.sub(r"[ \t]+", " ", t)).strip()
+
+
+def _assert_public_url(url: str) -> None:
+    """Reject non-http(s) URLs and hosts that resolve to private/internal addresses (SSRF guard)."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise HTTPException(status_code=400, detail="Enter a valid http(s) website URL.")
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
+    except socket.gaierror:
+        raise HTTPException(status_code=400, detail="Could not resolve that website address.")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            raise HTTPException(status_code=400, detail="That address is not allowed.")
+
+
+async def _fetch_page(url: str) -> tuple:
+    """Download a page (following up to 5 redirects, re-checking each hop) → (html, final_url)."""
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; MindpadBot/1.0)", "Accept": "text/html,application/xhtml+xml"}
+    async with httpx.AsyncClient(timeout=20, follow_redirects=False) as http:
+        for _ in range(6):
+            await asyncio.to_thread(_assert_public_url, url)
+            async with http.stream("GET", url, headers=headers) as resp:
+                if resp.is_redirect:
+                    url = urljoin(url, resp.headers.get("location", ""))
+                    continue
+                if resp.status_code >= 400:
+                    raise HTTPException(status_code=422, detail=f"The website returned an error ({resp.status_code}).")
+                ctype = resp.headers.get("content-type", "").lower()
+                if ctype and "html" not in ctype and "text" not in ctype:
+                    raise HTTPException(status_code=422, detail="That link is not a web page (use Upload for files).")
+                body = b""
+                async for chunk in resp.aiter_bytes():
+                    body += chunk
+                    if len(body) > _MAX_PAGE_BYTES:
+                        break
+                return body[:_MAX_PAGE_BYTES].decode(resp.encoding or "utf-8", errors="replace"), url
+    raise HTTPException(status_code=422, detail="Too many redirects.")
+
+
+@router.post("/upload-url")
+async def upload_url(
+    body: _UrlBody,
+    authorization: Optional[str] = Header(None),
+    x_notebook_id: Optional[str] = Header(None, alias="X-Notebook-Id"),
+):
+    """Add a website as a source: fetch the page, extract its text, index it."""
+    from chat import get_current_user
+    user_id, _ = await get_current_user(authorization)
+    if not x_notebook_id:
+        raise HTTPException(status_code=400, detail="X-Notebook-Id header is required")
+
+    url = body.url.strip()
+    if "://" not in url:
+        url = "https://" + url
+    await asyncio.to_thread(_assert_public_url, url)
+
+    # Scrape.do (handles JS-heavy / protected pages) when configured, else a direct fetch.
+    text, final_url, title = "", url, ""
+    if scrapedo.is_configured():
+        text = await scrapedo.scrape_markdown(url, render=True)
+        if text:
+            for line in text.splitlines():
+                if line.startswith("#"):
+                    title = line.lstrip("# ").strip()[:80]
+                    break
+    if not text:
+        try:
+            html, final_url = await _fetch_page(url)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Could not fetch that website: {exc}")
+        parser = _PageText()
+        parser.feed(html)
+        text = parser.text()
+        title = " ".join(parser.title.split())[:80]
+    title = title or (urlparse(final_url).hostname or "Website")
+    raw = text.encode("utf-8")
+
+    async def _text() -> str:
+        return text
+
+    return await _ingest_document(
+        user_id, x_notebook_id, title, raw, _text, kind="website", source_url=final_url,
+    )
+
+
+@router.post("/upload-audio")
+async def upload_audio(
+    file: UploadFile = File(...),
+    authorization: Optional[str] = Header(None),
+    x_notebook_id: Optional[str] = Header(None, alias="X-Notebook-Id"),
+):
+    """Add an audio file (mp3 …) as a source: transcribe it, then index the transcript."""
+    from chat import get_current_user
+    user_id, _ = await get_current_user(authorization)
+    if not x_notebook_id:
+        raise HTTPException(status_code=400, detail="X-Notebook-Id header is required")
+
+    filename = file.filename or "audio.mp3"
+    if os.path.splitext(filename)[1].lower() not in _AUDIO_EXTS:
+        raise HTTPException(status_code=415, detail="Unsupported audio type. Use mp3, wav, m4a, ogg, flac or aac.")
+    audio = await file.read()
+    if len(audio) > _MAX_AUDIO_BYTES:
+        raise HTTPException(status_code=413, detail="Audio file is too large (max 25 MB).")
+
+    async def _transcribe() -> str:
+        try:
+            return await transcribe_audio(audio, filename)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Transcription failed: {exc}")
+
+    return await _ingest_document(user_id, x_notebook_id, filename, audio, _transcribe, kind="audio")
 
 
 # ── Multimedia: extract images from PDF and index descriptions ──────────────────
@@ -829,6 +1034,7 @@ async def list_pdfs(
             "doc_id": 1, "name": 1, "size": 1,
             "total_tokens": 1, "chunk_count": 1,
             "tokens_per_chunk": 1, "uploaded_at": 1, "selected": 1,
+            "source_type": 1, "source_url": 1,
         },
     ).sort("uploaded_at", -1)
 

@@ -22,6 +22,7 @@ import {
   BookmarkPlus, ChevronDown, ChevronUp, Volume2,
 } from 'lucide-react';
 import { uploadToStorage } from './r2.js';
+import { notify } from './Dialogs.jsx';
 
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000';
 
@@ -100,7 +101,7 @@ export default function AudioPodcastModal({
       setSavedUrl(storedUrl);
       onSaved?.(notebookId, storedUrl);
     } catch (err) {
-      alert(`Save failed: ${err.message}`);
+      notify(`Save failed: ${err.message}`);
     } finally {
       setIsSaving(false);
     }
