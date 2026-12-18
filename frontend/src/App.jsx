@@ -585,9 +585,14 @@ export default function App() {
       if (res.ok) {
         const { auth_url } = await res.json();
         window.location.href = auth_url;
+      } else {
+        const err = await res.json().catch(() => ({}));
+        console.error('[Notion connect]', res.status, err);
+        alert(`Could not start Notion connection: ${err.detail || res.status}`);
       }
     } catch (err) {
       console.error('[Notion connect]', err);
+      alert(`Could not reach the server to connect Notion: ${err.message}`);
     }
   };
 
