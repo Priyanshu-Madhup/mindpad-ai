@@ -3673,7 +3673,7 @@ export default function App() {
           <div
             ref={chatScrollRef}
             data-ms-fade
-            className="flex-1 overflow-y-auto px-4 md:pl-2 md:pr-8 py-6 md:py-10 pb-4">
+            className={`flex-1 px-4 md:pl-2 md:pr-8 py-6 md:py-10 pb-4 ${(!historyLoading && chatHistory.length === 0 && !uploadingPdf) ? 'overflow-hidden' : 'overflow-y-auto'}`}>
             <div className="w-full max-w-full space-y-8 overflow-x-hidden">
               {/* Welcome / Analysing state — empty chat + no history loading */}
               {!historyLoading && chatHistory.length === 0 && (
@@ -3734,7 +3734,7 @@ export default function App() {
                   </motion.div>
                 ) : (
                   /* ── Default welcome dashboard ───────────────────────────── */
-                  <div className="w-full space-y-8">
+                  <div className="w-full space-y-8 md:pl-6">
                     {/* Greeting */}
                     <div>
                       <h1 className="text-2xl sm:text-4xl font-bold font-display text-slate-800 dark:text-white leading-tight">
@@ -3774,6 +3774,39 @@ export default function App() {
                         </button>
                       ))}
                     </div>
+
+                    {/* Add-sources strip — click anywhere to open the upload dialog */}
+                    <button
+                      onClick={() => {
+                        if (!activeNotebookId) { notify('Select or create a notebook first.'); return; }
+                        setSourceModalTargetId(activeNotebookId);
+                        setShowSourceModal(true);
+                      }}
+                      className="studio-card group relative w-full flex flex-wrap items-center justify-between gap-x-6 gap-y-3 px-5 py-4 rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-900/40 hover:bg-white dark:hover:bg-slate-900 hover:border-primary/40 transition-colors text-left"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0 group-hover:bg-primary group-hover:border-primary transition-colors">
+                          <Plus className="w-4 h-4 text-slate-600 dark:text-slate-300 group-hover:text-white transition-colors" />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-sm font-bold text-slate-800 dark:text-slate-100 leading-tight">Add your sources</p>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">Upload a file or paste a link — Midy AI indexes it for chat.</p>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {[
+                          { label: 'PDF', icon: <FileText className="w-3.5 h-3.5" /> },
+                          { label: 'MP3', icon: <Podcast className="w-3.5 h-3.5" /> },
+                          { label: 'Website', icon: <Globe className="w-3.5 h-3.5" /> },
+                          { label: 'Notion', icon: <svg viewBox="0 0 24 24" className="w-3.5 h-3.5" fill="currentColor" aria-hidden="true"><path d="M4.459 4.208c.746.606 1.026.56 2.428.466l13.215-.793c.28 0 .047-.28-.046-.326L17.86 1.968c-.42-.326-.981-.7-2.055-.607L3.01 2.295c-.466.046-.56.28-.374.466zm.793 3.08v13.904c0 .747.373 1.027 1.214.98l14.523-.84c.841-.046.935-.56.935-1.167V6.354c0-.606-.233-.933-.748-.887l-15.177.887c-.56.047-.747.327-.747.934zm14.337.745c.093.42 0 .84-.42.888l-.7.14v10.264c-.608.327-1.168.514-1.635.514-.748 0-.935-.234-1.495-.933l-4.577-7.186v6.952L12.21 19s0 .84-1.168.84l-3.222.186c-.093-.186 0-.653.327-.746l.84-.233V9.854L7.822 9.76c-.094-.42.14-1.026.793-1.073l3.456-.233 4.764 7.279v-6.44l-1.215-.14c-.093-.514.28-.887.747-.933zM1.936 1.035l13.31-.98c1.634-.14 2.055-.047 3.082.7l4.249 2.986c.7.513.934.653.934 1.213v16.378c0 1.026-.373 1.634-1.68 1.726l-15.458.934c-.98.047-1.448-.093-1.962-.747l-3.129-4.06c-.56-.747-.793-1.306-.793-1.96V2.667c0-.839.374-1.54 1.447-1.632z" /></svg> },
+                        ].map(src => (
+                          <span key={src.label} className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                            {src.icon}
+                            {src.label}
+                          </span>
+                        ))}
+                      </div>
+                    </button>
                   </div>
                 )
               )}
