@@ -551,7 +551,7 @@ export default function App() {
   const connectNotion = async () => {
     try {
       const token = await getToken();
-      const res = await fetch(`${BACKEND_URL}/notion/connect`, {
+      const res = await fetch(`${BACKEND_URL}/notion/connect?origin=${encodeURIComponent(window.location.origin)}`, {
         headers: { Authorization: `Bearer ${token}` },
       });
       if (res.ok) {
