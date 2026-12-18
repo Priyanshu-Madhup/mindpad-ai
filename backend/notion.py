@@ -66,30 +66,38 @@ _notebooks_col         = _db["notebooks"]           # shared with chat.py
 
 
 # ── CSRF-safe state helpers ────────────────────────────────────────────────────
-def _make_state(user_id: str) -> str:
-    """Return a base64url-encoded state string: `<user_id>.<hmac_hex>`.
-    The HMAC prevents an attacker from forging a state that binds to a
-    different user_id (CSRF protection for the OAuth callback).
+def _clean_origin(origin: str) -> str:
+    """Accept only a plain http(s) origin (scheme://host[:port]); otherwise return ''."""
+    m = re.match(r"^(https?://[A-Za-z0-9.\-]+(?::\d+)?)/?$", (origin or "").strip())
+    return m.group(1) if m else ""
+
+
+def _make_state(user_id: str, origin: str = "") -> str:
+    """Return a base64url-encoded state string: `<user_id>|<origin>.<hmac_hex>`.
+    The HMAC prevents tampering with the user or the return origin (CSRF /
+    open-redirect protection for the OAuth callback).
     """
+    payload = f"{user_id}|{_clean_origin(origin)}"
     sig = hmac.new(
-        NOTION_STATE_SECRET.encode(), user_id.encode(), hashlib.sha256
+        NOTION_STATE_SECRET.encode(), payload.encode(), hashlib.sha256
     ).hexdigest()
-    raw = f"{user_id}.{sig}"
+    raw = f"{payload}.{sig}"
     return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
 
 
-def _parse_state(state: str) -> Optional[str]:
-    """Verify the HMAC signature and return user_id, or None if tampered."""
+def _parse_state(state: str) -> Optional[tuple]:
+    """Verify the HMAC signature and return (user_id, origin), or None if tampered."""
     try:
         # Restore base64 padding
-        padded = state + "=" * (4 - len(state) % 4)
+        padded = state + "=" * (-len(state) % 4)
         raw = base64.urlsafe_b64decode(padded.encode()).decode()
-        user_id, sig = raw.rsplit(".", 1)
+        payload, sig = raw.rsplit(".", 1)
         expected = hmac.new(
-            NOTION_STATE_SECRET.encode(), user_id.encode(), hashlib.sha256
+            NOTION_STATE_SECRET.encode(), payload.encode(), hashlib.sha256
         ).hexdigest()
         if hmac.compare_digest(sig, expected):
-            return user_id
+            user_id, _, origin = payload.partition("|")
+            return user_id, origin
     except Exception:
         pass
     return None
@@ -437,7 +445,7 @@ async def notion_status(authorization: Optional[str] = Header(None)):
 
 
 @router.get("/connect")
-async def notion_connect(authorization: Optional[str] = Header(None)):
+async def notion_connect(authorization: Optional[str] = Header(None), origin: Optional[str] = Query(None)):
     """Return the Notion OAuth authorization URL for the frontend to redirect to."""
     from chat import get_current_user
     if not NOTION_CLIENT_ID or not NOTION_REDIRECT_URI:
@@ -447,7 +455,7 @@ async def notion_connect(authorization: Optional[str] = Header(None)):
                    "Set NOTION_CLIENT_ID, NOTION_CLIENT_SECRET, and NOTION_REDIRECT_URI.",
         )
     user_id, _ = await get_current_user(authorization)
-    state = _make_state(user_id)
+    state = _make_state(user_id, origin or "")
 
     from urllib.parse import urlencode
     params = urlencode({
@@ -471,22 +479,27 @@ async def notion_callback(
     Validates the HMAC-signed state, exchanges the code for tokens, and
     persists them to MongoDB. Redirects the browser back to the frontend.
     """
+    # Return the browser to the origin it started from (signed into the state),
+    # falling back to FRONTEND_URL.
+    parsed = _parse_state(state) if state else None
+    base = (_clean_origin(parsed[1]) if parsed else "") or FRONTEND_URL
+
     if error:
         reason = error if re.match(r"^[\w_]+$", error) else "access_denied"
-        return RedirectResponse(url=f"{FRONTEND_URL}?notion=error&reason={reason}")
+        return RedirectResponse(url=f"{base}?notion=error&reason={reason}")
 
     if not code or not state:
-        return RedirectResponse(url=f"{FRONTEND_URL}?notion=error&reason=missing_params")
+        return RedirectResponse(url=f"{base}?notion=error&reason=missing_params")
 
-    user_id = _parse_state(state)
+    user_id = parsed[0] if parsed else None
     if not user_id:
-        return RedirectResponse(url=f"{FRONTEND_URL}?notion=error&reason=invalid_state")
+        return RedirectResponse(url=f"{base}?notion=error&reason=invalid_state")
 
     try:
         token_data = await _exchange_code(code)
     except Exception as exc:
         print(f"[Notion callback] Token exchange failed: {exc}")
-        return RedirectResponse(url=f"{FRONTEND_URL}?notion=error&reason=token_exchange_failed")
+        return RedirectResponse(url=f"{base}?notion=error&reason=token_exchange_failed")
 
     access_token  = token_data.get("access_token",  "")
     refresh_token = token_data.get("refresh_token", "")
@@ -496,7 +509,7 @@ async def notion_callback(
     bot_id        = token_data.get("bot_id", "")
 
     if not access_token:
-        return RedirectResponse(url=f"{FRONTEND_URL}?notion=error&reason=no_token")
+        return RedirectResponse(url=f"{base}?notion=error&reason=no_token")
 
     await notion_connections_col.update_one(
         {"user_id": user_id},
@@ -515,7 +528,7 @@ async def notion_callback(
         upsert=True,
     )
     print(f"[Notion] Connected workspace '{workspace_name}' for user {user_id[:12]}…")
-    return RedirectResponse(url=f"{FRONTEND_URL}?notion=connected")
+    return RedirectResponse(url=f"{base}?notion=connected")
 
 
 @router.delete("/disconnect")
