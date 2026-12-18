@@ -250,6 +250,31 @@
   to { --studio-pill-angle: 360deg; }
 }
 
+/* Same moving perimeter line on the AI Studio tool cards */
+.studio-card::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 2px;
+  background: conic-gradient(from var(--studio-pill-angle), transparent 0 65%, var(--color-primary) 100%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  opacity: 0;
+  transition: opacity 0.2s;
+  pointer-events: none;
+}
+/* Cards with overflow:hidden clip the -1px bleed, so sit the line inside the edge */
+.studio-card-clip::before { inset: 0; padding: 1.5px; z-index: 1; }
+.dark .studio-card::before {
+  background: conic-gradient(from var(--studio-pill-angle), transparent 0 65%, #e2e8f0 100%);
+}
+.studio-card:hover::before {
+  opacity: 1;
+  animation: studio-pill-spin 1.6s linear infinite;
+}
+
 /* ── Fluid progress fill (Visual Podcast card) — flows left → right ───────── */
 @keyframes fluid-flow-up   { from { transform: translateY(0); }    to { transform: translateY(-50%); } }
 @keyframes fluid-flow-down { from { transform: translateY(-50%); } to { transform: translateY(0); } }

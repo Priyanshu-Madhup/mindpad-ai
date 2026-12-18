@@ -9,15 +9,14 @@ Pipeline:
   3. Retrieve top-5 Pinecone chunks for "important topics key concepts" via retrieve_rag_context().
   4. Combine summaries + chunks into a rich context block.
   5. Fail-fast HTTP 422 if both sources are empty.
-  6. GPT-OSS-20B generates exactly N Q&A cards as strict JSON.
+  6. the LLM generates exactly N Q&A cards as strict JSON.
   7. Return { cards, topic, num_cards }.
 """
 
 import os
-import asyncio
 import re as _re
 import json as _json
-from html.parser import HTMLParser
+from htmlutil import strip_html
 from typing import List, Optional, Tuple
 
 from fastapi import APIRouter, Header, HTTPException
@@ -51,27 +50,6 @@ async def _get_current_user(authorization: Optional[str]):
     return await get_current_user(authorization)
 
 
-# ── HTML stripper ─────────────────────────────────────────────────────────────
-class _Stripper(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self._parts: List[str] = []
-
-    def handle_data(self, data: str):
-        t = data.strip()
-        if t:
-            self._parts.append(t)
-
-    def get_text(self) -> str:
-        return " ".join(self._parts)
-
-
-def _strip_html(html: str) -> str:
-    s = _Stripper()
-    s.feed(html)
-    return s.get_text()
-
-
 # ── Fetch PDF summaries from MongoDB ─────────────────────────────────────────
 async def _fetch_summaries(
     user_id: str, notebook_id: str, doc_ids: List[str]
@@ -98,7 +76,7 @@ async def _fetch_summaries(
         raw = doc.get("summary", "")
         if not raw:
             continue
-        plain = _strip_html(raw)[:800]
+        plain = strip_html(raw)[:800]
         if plain:
             parts.append(f"[{name}]: {plain}")
             names.append(name)
@@ -131,7 +109,7 @@ async def _retrieve_chunks(user_id: str, doc_ids: List[str], top_k: int = 5) -> 
 # ── Generate Q&A cards via LLM ────────────────────────────────────────────────
 async def _generate_cards(context: str, num_cards: int) -> List[dict]:
     """
-    Ask GPT-OSS-20B to produce `num_cards` Q&A pairs as a strict JSON array.
+    Ask the LLM to produce `num_cards` Q&A pairs as a strict JSON array.
     Strips <think>…</think> blocks before parsing.
     """
     system_prompt = (

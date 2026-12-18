@@ -5,7 +5,7 @@ Flow (per user query):
   1. Call Serper.dev → get top N organic links for the query
   2. For each link, call Firecrawl (scrape → markdown, cached 1 h)
   3. Concatenate markdown from all pages
-  4. Tokenise → let Groq decide the optimal number of chunks (same
+  4. Tokenise → let the LLM decide the optimal number of chunks (same
      dynamic-chunking logic as PDF pipeline, capped 200–1000 tok/chunk)
   5. Embed chunks with Pinecone multilingual-e5-large
   6. Upsert into the user's Pinecone namespace with a unique doc_id
@@ -172,7 +172,7 @@ async def index_scraped_content(
         print("[DeepResearch] Content too short — skipping indexing.")
         return None
 
-    # Use the same Groq-driven dynamic chunking as the PDF pipeline
+    # Use the same LLM-driven dynamic chunking as the PDF pipeline
     label = f"Deep Research: {query[:60]}"
     num_chunks_target = await decide_chunk_count(total_tokens, label)
     tokens_per_chunk = min(1000, max(200, total_tokens // max(1, num_chunks_target)))

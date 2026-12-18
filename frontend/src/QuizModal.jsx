@@ -379,7 +379,7 @@ export default function QuizModal({
   const [currentDifficulty, setCurrentDifficulty] = useState(difficulty);
   const textareaRef = useRef(null);
 
-  // Voice recording state (mirrors main chat bar — Whisper transcription)
+  // Voice recording state (mirrors main chat bar — speech-to-text)
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const mediaRecorderRef = useRef(null);

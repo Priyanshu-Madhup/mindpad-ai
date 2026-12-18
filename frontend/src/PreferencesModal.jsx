@@ -6,8 +6,6 @@ import {
   Video, Mic, Save, Sparkles, Microscope, Globe, BrainCog,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { storage } from './firebase.jsx';
-import { ref, getMetadata, deleteObject } from 'firebase/storage';
 
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000';
 
@@ -136,9 +134,7 @@ export default function PreferencesModal({
   // ── Fetch ─────────────────────────────────────────────────────────────────
   // Usage is a tracked variable on the backend (users_meta.storage_used_bytes),
   // kept up to date on every upload / delete. The bar is drawn straight from it.
-  // Firebase is only queried as a one-time backup when the variable is still null
-  // (some stored file has no recorded size yet); the sizes are then posted back
-  // so the variable is populated for good.
+  // If it is still null the file list is loaded instead and the bar is summed from it.
   const [loadingFiles, setLoadingFiles] = useState(false);
 
   const buildStorageData = (bd, files = null) => {
@@ -155,8 +151,7 @@ export default function PreferencesModal({
     };
   };
 
-  // Per-file list. Sizes come from MongoDB; Firebase getMetadata() is used only
-  // for items with no stored size (legacy files), and the result is synced back.
+  // Per-file list. Every size is stored in MongoDB when the file is saved to R2.
   const loadFiles = useCallback(async () => {
     if (!user?.id || !getToken) return;
     setLoadingFiles(true);
@@ -168,28 +163,11 @@ export default function PreferencesModal({
       if (!res.ok) throw new Error(`Backend ${res.status}`);
       const data = await res.json();
 
-      const missing = [];
-      const withSize = (type, idOf, urlOf) => async (item) => {
-        if (typeof item.size === 'number') return item;
-        let size = 0;
-        try { const m = await getMetadata(ref(storage, urlOf(item))); size = m.size || 0; } catch { /* orphaned */ }
-        missing.push({ type, id: idOf(item), size });
-        return { ...item, size };
-      };
-      const [pdfFiles, canvasFiles, audioFiles, visualFiles] = await Promise.all([
-        Promise.all((data.pdfs || []).map(withSize('pdf', i => i.doc_id, i => i.firebase_pdf_url))),
-        Promise.all((data.canvas_urls || []).map(withSize('canvas', i => i.notebook_id, i => i.url))),
-        Promise.all((data.audio_podcasts || []).map(withSize('audio', i => i.notebook_id, i => i.url))),
-        Promise.all((data.visual_podcasts || []).map(withSize('visual', i => i.notebook_id, i => i.url))),
-      ]);
-
-      if (missing.length) {
-        fetch(`${BACKEND_URL}/storage/sync`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ items: missing }),
-        }).catch(e => console.warn('[Storage sync]', e));
-      }
+      const withSize = (item) => ({ ...item, size: typeof item.size === 'number' ? item.size : 0 });
+      const pdfFiles = (data.pdfs || []).map(withSize);
+      const canvasFiles = (data.canvas_urls || []).map(withSize);
+      const audioFiles = (data.audio_podcasts || []).map(withSize);
+      const visualFiles = (data.visual_podcasts || []).map(withSize);
 
       const sum = (arr) => arr.reduce((t, f) => t + (f.size || 0), 0);
       setStorageData(buildStorageData(
@@ -222,7 +200,7 @@ export default function PreferencesModal({
           }
         }
       }
-      await loadFiles();                  // variable unknown (or manual refresh) → backup path
+      await loadFiles();                  // variable unknown (or manual refresh) → sum from the file list
     } catch (e) {
       console.error('[Storage summary]', e);
       await loadFiles();
@@ -252,22 +230,19 @@ export default function PreferencesModal({
     setBulkDeleting(true);
     try {
       const token = await getToken();
-      await Promise.all([...selectedForDelete.values()].map(async ({ type, id, url }) => {
+      // The backend deletes the file from R2 and clears the database fields in one call.
+      await Promise.all([...selectedForDelete.values()].map(async ({ type, id }) => {
         try {
           if (type === 'pdf') {
-            try { await deleteObject(ref(storage, url)); } catch { /* gone */ }
             await fetch(`${BACKEND_URL}/storage/pdf/${id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
             onPdfDeleted?.(id);
           } else if (type === 'canvas') {
-            try { await deleteObject(ref(storage, url)); } catch { /* gone */ }
             await fetch(`${BACKEND_URL}/storage/canvas/${id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
             onCanvasDeleted?.(id);
           } else if (type === 'audio') {
-            try { await deleteObject(ref(storage, url)); } catch { /* gone */ }
             await fetch(`${BACKEND_URL}/storage/audio-podcast/${id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
             onAudioPodcastDeleted?.(id);
           } else if (type === 'visual') {
-            try { await deleteObject(ref(storage, url)); } catch { /* gone */ }
             await fetch(`${BACKEND_URL}/storage/visual-podcast/${id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
             onVisualPodcastDeleted?.(id);
           }
@@ -543,7 +518,7 @@ export default function PreferencesModal({
                             key={key} itemKey={key} icon={FileText} name={pdf.name}
                             metaText={formatBytes(pdf.size)}
                             isSelected={selectedForDelete.has(key)}
-                            onToggle={() => toggleItem(key, { type: 'pdf', id: pdf.doc_id, url: pdf.firebase_pdf_url, name: pdf.name })}
+                            onToggle={() => toggleItem(key, { type: 'pdf', id: pdf.doc_id, url: pdf.pdf_url, name: pdf.name })}
                           />
                         );
                       })}

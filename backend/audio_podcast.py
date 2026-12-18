@@ -9,13 +9,13 @@ Pipeline per request:
                      "summarise the whole document in a very very detailed manner"
   3. MongoDB       — HTML summaries from pdf_docs (plain-text, capped per doc).
   4. Merge         — chunks (most specific) + summaries → rich context block.
-  5. Pass 1 LLM    — Qwen (OpenRouter) → long-form lecture script.
-  6. Pass 2 LLM    — Qwen (OpenRouter) → humanise into warm, spoken-word narration.
-  7. Kokoro TTS    — hexgrad/kokoro-82m (OpenRouter) → 16-bit PCM 24 kHz → WAV.
+  5. Pass 1 LLM    — LLM (OpenRouter) → long-form lecture script.
+  6. Pass 2 LLM    — LLM (OpenRouter) → humanise into warm, spoken-word narration.
+  7. TTS    — TTS model (OpenRouter) → 16-bit PCM 24 kHz → WAV.
   8. Return        — { audio_b64, script, topic, word_count } as JSON.
 
 Save/delete:
-  PATCH  /notebooks/{notebook_id}/audio-podcast  — persist Firebase URL in MongoDB
+  PATCH  /notebooks/{notebook_id}/audio-podcast  — persist the R2 URL in MongoDB
   DELETE /notebooks/{notebook_id}/audio-podcast  — remove URL from MongoDB
 """
 
@@ -23,13 +23,14 @@ import os
 import re
 import base64
 from datetime import datetime, timezone
-from html.parser import HTMLParser
+from htmlutil import strip_html
 from typing import List, Optional, Tuple
 
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 from llm import llm_complete, synthesize_wav
-from storage import refresh_storage_used
+from storage import refresh_storage_used, discard_replaced_file
+import r2
 from motor.motor_asyncio import AsyncIOMotorClient
 from bson import ObjectId
 from dotenv import load_dotenv
@@ -57,25 +58,6 @@ async def _auth(authorization: Optional[str]) -> Tuple[str, str]:
     from chat import get_current_user
     return await get_current_user(authorization)
 
-# ── HTML stripper ─────────────────────────────────────────────────────────────
-class _Stripper(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self._p: List[str] = []
-
-    def handle_data(self, data: str):
-        t = data.strip()
-        if t:
-            self._p.append(t)
-
-    def get_text(self) -> str:
-        return " ".join(self._p)
-
-def _strip_html(html: str) -> str:
-    s = _Stripper()
-    s.feed(html)
-    return s.get_text()
-
 # ── MongoDB: fetch PDF summaries ──────────────────────────────────────────────
 async def _fetch_summaries(
     user_id: str, notebook_id: str, doc_ids: List[str]
@@ -96,7 +78,7 @@ async def _fetch_summaries(
     parts: List[str] = []
     names: List[str] = []
     for d in docs:
-        plain = _strip_html(d.get("summary", ""))[:1200]
+        plain = strip_html(d.get("summary", ""))[:1200]
         if plain:
             parts.append(f"[{d.get('name', 'Document')}]: {plain}")
             names.append(d.get("name", "Document"))
@@ -128,7 +110,7 @@ async def _retrieve_chunks(user_id: str, doc_ids: List[str]) -> str:
 # ── LLM Pass 1: research-mode lecture script ──────────────────────────────────
 async def _generate_lecture_script(context: str, topic: str) -> str:
     """
-    Use the Qwen model to produce a thorough,
+    Use the LLM to produce a thorough,
     structured lecture script from the merged document context.
     Output: long-form plain text, ~3 000-5 000 words.
     """
@@ -198,9 +180,9 @@ async def _humanise_script(lecture_script: str) -> str:
     print(f"[AudioPodcast] Pass 2 narration: {len(raw)} chars")
     return raw
 
-# ── Kokoro TTS (OpenRouter) → WAV bytes ───────────────────────────────────────
+# ── TTS (OpenRouter) → WAV bytes ───────────────────────────────────────
 async def _tts(text: str) -> bytes:
-    """Synthesise speech with Kokoro-82M. Truncates to 5 000 chars. Returns WAV bytes."""
+    """Synthesise speech with the TTS model. Truncates to 5 000 chars. Returns WAV bytes."""
     return await synthesize_wav(text[:5000])
 
 # ── Main generation route ──────────────────────────────────────────────────────
@@ -211,7 +193,7 @@ async def generate_audio_podcast(
 ):
     """
     Full audio podcast generation pipeline:
-      RAG retrieval → research-LLM lecture → humanise → Kokoro TTS → base64 WAV.
+      RAG retrieval → research-LLM lecture → humanise → TTS → base64 WAV.
     Returns: { audio_b64, script, topic, word_count }
     """
     user_id, _ = await _auth(authorization)
@@ -256,7 +238,7 @@ async def generate_audio_podcast(
 
     final_script = narration or lecture_script
 
-    # 6. Kokoro TTS → WAV bytes
+    # 6. TTS → WAV bytes
     try:
         wav_bytes = await _tts(final_script)
     except Exception as exc:
@@ -274,7 +256,7 @@ async def generate_audio_podcast(
         "word_count": word_count,
     }
 
-# ── Save Firebase URL ─────────────────────────────────────────────────────────
+# ── Save the stored file URL ──────────────────────────────────────────────────
 @router.patch("/notebooks/{notebook_id}/audio-podcast")
 async def save_audio_podcast_url(
     notebook_id: str,
@@ -286,6 +268,9 @@ async def save_audio_podcast_url(
         oid = ObjectId(notebook_id)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid notebook ID")
+    if not r2.url_belongs_to(body.url, user_id):
+        raise HTTPException(status_code=400, detail="URL is not inside your storage folder")
+    previous = await _notebooks.find_one({"_id": oid, "user_id": user_id}, {"audio_podcast_url": 1})
     update: dict = {"$set": {
         "audio_podcast_url": body.url,
         "updated_at": datetime.now(timezone.utc),
@@ -295,10 +280,11 @@ async def save_audio_podcast_url(
     else:
         update["$unset"] = {"audio_podcast_size": ""}
     await _notebooks.update_one({"_id": oid, "user_id": user_id}, update)
+    await discard_replaced_file((previous or {}).get("audio_podcast_url", ""), body.url)
     await refresh_storage_used(user_id)
     return {"ok": True}
 
-# ── Delete Firebase URL ───────────────────────────────────────────────────────
+# ── Delete the podcast (database fields and the R2 file) ─────────────────────
 @router.delete("/notebooks/{notebook_id}/audio-podcast")
 async def delete_audio_podcast_url(
     notebook_id: str,
@@ -316,5 +302,6 @@ async def delete_audio_podcast_url(
             "$set":   {"updated_at": datetime.now(timezone.utc)},
         },
     )
+    await r2.delete_prefix(f"{r2.user_prefix(user_id)}audio-podcast/{notebook_id}/")
     await refresh_storage_used(user_id)
     return {"ok": True}

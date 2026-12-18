@@ -6,7 +6,7 @@ FastAPI router — Video Suggestions feature.
 Pipeline:
   1. Fetch HTML summaries for selected PDFs from MongoDB pdf_docs.
   2. Fail fast (422) if no summaries exist — no fallback to garbage input.
-  3. GPT-OSS-20B generates 4 focused YouTube search queries from the real content.
+  3. the LLM generates 4 focused YouTube search queries from the real content.
   4. Concurrently call Serper.dev /videos for each query.
   5. Deduplicate, cap, return.
 """
@@ -15,7 +15,7 @@ import os
 import asyncio
 import re as _re
 import json as _json
-from html.parser import HTMLParser
+from htmlutil import strip_html
 from typing import List, Optional, Tuple
 
 import httpx
@@ -51,24 +51,6 @@ async def _get_current_user(authorization: Optional[str]):
     return await get_current_user(authorization)
 
 
-# ── HTML strip ───────────────────────────────────────────────────────────────────
-class _Stripper(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self._parts: List[str] = []
-    def handle_data(self, data: str):
-        t = data.strip()
-        if t:
-            self._parts.append(t)
-    def get_text(self) -> str:
-        return " ".join(self._parts)
-
-def _strip_html(html: str) -> str:
-    s = _Stripper()
-    s.feed(html)
-    return s.get_text()
-
-
 # ── Fetch summaries from pdf_docs ────────────────────────────────────────────────
 async def _fetch_pdf_summaries(
     user_id: str, notebook_id: str, doc_ids: List[str]
@@ -97,7 +79,7 @@ async def _fetch_pdf_summaries(
         if not raw:
             print(f"[VideoSuggestions]  · '{name}' — no summary stored")
             continue
-        plain = _strip_html(raw)[:800]
+        plain = strip_html(raw)[:800]
         if plain:
             parts.append(f"[{name}]: {plain}")
             names.append(name)
@@ -108,7 +90,7 @@ async def _fetch_pdf_summaries(
 # ── Generate keyword queries ─────────────────────────────────────────────────────
 async def _generate_keyword_queries(doc_context: str) -> List[str]:
     """
-    Ask GPT-OSS-20B to produce 4 YouTube search queries from the document content.
+    Ask the LLM to produce 4 YouTube search queries from the document content.
     """
     system_prompt = (
         "You are an expert at crafting precise YouTube search queries for academic topics. "

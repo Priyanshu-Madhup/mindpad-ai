@@ -157,7 +157,7 @@ Q: Is there a mobile app?
 A: Not yet. The web app is fully responsive and works great on phones and tablets.
 
 Q: What is the storage limit?
-A: There is a 200 MB cap for Firebase Storage (PDFs and Insight Canvas images combined). You can view your usage and delete files in the Preferences panel (Storage Usage Dashboard).
+A: There is a 200 MB storage cap (PDFs and Insight Canvas images combined). You can view your usage and delete files in the Preferences panel (Storage Usage Dashboard).
 
 Q: What is Research Mode?
 A: Research Mode switches the AI to extended reasoning with a larger output budget and increases document retrieval depth. It produces longer, more analytical responses with cited sources. Toggle it in the Settings panel.

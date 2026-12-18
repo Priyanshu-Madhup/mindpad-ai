@@ -3,7 +3,7 @@ rag.py — RAG (Retrieval-Augmented Generation) module for Mindpad AI.
 
 Architecture:
   • Upload  → PyPDF2 text extraction → tiktoken token count
-           → Groq decides optimal chunk count (hard cap: 1000 tokens/chunk)
+           → the LLM decides optimal chunk count (hard cap: 1000 tokens/chunk)
            → Pinecone multilingual-e5-large embeds each chunk
            → vectors upserted into namespace = Clerk user_id
            → metadata (doc_id, name, chunk_count…) saved to MongoDB
@@ -32,6 +32,7 @@ from bson import ObjectId
 from fastapi import APIRouter, UploadFile, File, Header, HTTPException
 from llm import llm_complete
 from storage import refresh_storage_used
+import r2
 from pinecone import Pinecone, ServerlessSpec
 from dotenv import load_dotenv
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -132,10 +133,10 @@ def get_index():
     return _init_index()
 
 
-# ── Groq: choose optimal chunk count ──────────────────────────────────────────
+# ── LLM: choose optimal chunk count ──────────────────────────────────────────
 async def decide_chunk_count(total_tokens: int, pdf_name: str) -> int:
     """
-    Ask Groq to pick the ideal number of chunks that balances semantic
+    Ask the LLM to pick the ideal number of chunks that balances semantic
     coherence vs. retrieval precision.  Hard constraints are enforced
     after the LLM responds:
       - max 1000 tokens / chunk
@@ -175,7 +176,7 @@ async def decide_chunk_count(total_tokens: int, pdf_name: str) -> int:
         n = int(all_ints[-1]) if all_ints else 0
 
     clamped = max(min_n, min(n, max_n, 50))
-    print(f"[RAG] Groq suggested {n} chunks → clamped to {clamped} (valid range {min_n}–{min(max_n, 50)})")
+    print(f"[RAG] LLM suggested {n} chunks → clamped to {clamped} (valid range {min_n}–{min(max_n, 50)})")
     return clamped
 
 
@@ -204,7 +205,7 @@ async def generate_pdf_summary(doc_id: str, user_id: str, filename: str) -> tupl
       1. Embed a broad summary query
       2. Retry querying Pinecone up to 4 times (3 s apart) — serverless
          indexes can take a few seconds to become queryable after upsert
-      3. Feed the top-10 retrieved chunks to Groq, which responds with:
+      3. Feed the top-10 retrieved chunks to the LLM, which responds with:
              NOTEBOOK_NAME: <4-7 word title in Title Case>
              <rest is clean HTML summary>
       4. Parse the first line to extract the notebook name
@@ -221,7 +222,7 @@ async def generate_pdf_summary(doc_id: str, user_id: str, filename: str) -> tupl
         index = await asyncio.to_thread(get_index)
 
         # ── Retry loop: wait for Pinecone to index the freshly upserted vectors
-        # top_k=4 keeps us inside Groq's 8000 TPM limit:
+        # top_k=4 keeps us inside the LLM token limit:
         #   4 chunks × ~1000 tokens = ~4000 ctx + ~500 prompt + 1200 output ≈ 5700 total
         # (top_k=10 was causing rate-limit failures on subsequent uploads)
         results = None
@@ -391,7 +392,7 @@ async def upload_pdf(
          If match found → reuse existing doc_id / vectors (skip steps 1-6)
       1. Extract text (PyPDF2)
       2. Count tokens (tiktoken cl100k_base)
-      3. Groq decides optimal chunk count (max 1000 tokens/chunk)
+      3. the LLM decides optimal chunk count (max 1000 tokens/chunk)
       4. Split text into chunks
       5. Embed with Pinecone multilingual-e5-large
       6. Upsert into Pinecone — namespace = Clerk user_id
@@ -452,7 +453,7 @@ async def upload_pdf(
         orig_chunks      = existing_doc.get("chunk_count", 0)
         orig_tpc         = existing_doc.get("tokens_per_chunk", 0)
         orig_summary     = existing_doc.get("summary", "")
-        orig_firebase    = existing_doc.get("firebase_pdf_url", "")
+        orig_pdf_url    = existing_doc.get("pdf_url", "")
         orig_name        = existing_doc.get("suggested_name") or existing_doc.get("name", filename)
 
         print(f"[RAG] ♻️  Duplicate PDF detected — reusing doc_id={orig_doc_id} "
@@ -473,7 +474,7 @@ async def upload_pdf(
             "uploaded_at":      datetime.now(timezone.utc),
             "selected":         True,
             "summary":          orig_summary,
-            "firebase_pdf_url": orig_firebase,
+            "pdf_url": orig_pdf_url,
             "pdf_hash":         pdf_hash,
             "reused_from":      existing_doc["_id"],  # audit trail
         }
@@ -509,8 +510,8 @@ async def upload_pdf(
             "selected":         True,
             "summary":          orig_summary,
             "suggested_name":   orig_name,
-            "firebase_pdf_url": orig_firebase,
-            "reused":           True,   # ← tells frontend to skip Firebase re-upload
+            "pdf_url": orig_pdf_url,
+            "reused":           True,   # ← tells frontend to skip the file re-upload
         }
     # ── End fast path ─────────────────────────────────────────────────────────
 
@@ -534,7 +535,7 @@ async def upload_pdf(
     total_tokens = count_tokens(full_text)
     print(f"[RAG] '{filename}' → {total_tokens} tokens")
 
-    # ── 3. Groq decides chunk count ────────────────────────────────────────────
+    # ── 3. the LLM decides chunk count ────────────────────────────────────────────
     num_chunks_target = await decide_chunk_count(total_tokens, filename)
     tokens_per_chunk = min(1000, max(200, total_tokens // max(1, num_chunks_target)))
 
@@ -590,7 +591,7 @@ async def upload_pdf(
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Pinecone upsert failed: {exc}")
 
-    # ── 7. Save metadata to MongoDB (summary + firebase_url added later) ────────
+    # ── 7. Save metadata to MongoDB (summary + pdf_url added later) ────────
     await pdf_docs_col.insert_one({
         "doc_id":           doc_id,
         "notebook_id":      notebook_id,
@@ -603,31 +604,9 @@ async def upload_pdf(
         "uploaded_at":      datetime.now(timezone.utc),
         "selected":         True,
         "summary":          "",   # placeholder — filled in step 8
-        "firebase_pdf_url": "",   # placeholder — filled by frontend after Firebase upload
+        "pdf_url": "",   # placeholder — set by POST /storage/upload after the file is stored in R2
         "pdf_hash":         pdf_hash,  # for deduplication on future uploads
     })
-
-    # ── 7b. Backfill pdf_hash on legacy docs (uploaded before dedup was added) ──
-    # Older documents for this user share the same filename + byte size but have
-    # no pdf_hash field because they predate this feature.  Stamping the hash now
-    # means the *next* re-upload of those PDFs will correctly hit the fast path.
-    try:
-        backfill_result = await pdf_docs_col.update_many(
-            {
-                "user_id":  user_id,
-                "name":     filename,
-                "size":     len(pdf_bytes),
-                "pdf_hash": {"$exists": False},   # only legacy docs without a hash
-            },
-            {"$set": {"pdf_hash": pdf_hash}},
-        )
-        if backfill_result.modified_count:
-            print(
-                f"[RAG] Backfilled pdf_hash onto {backfill_result.modified_count} "
-                f"legacy doc(s) for '{filename}' — future re-uploads will skip processing"
-            )
-    except Exception as exc:
-        print(f"[RAG] Warning: pdf_hash backfill failed (non-fatal): {exc}")
 
     # ── 8a. Multimedia retrieval: extract images, describe with Llama 4 Scout,
     #          embed descriptions, upsert into same Pinecone namespace ─────────
@@ -703,7 +682,7 @@ async def extract_and_index_images(
 ) -> int:
     """
     Extract images from a PDF using PyMuPDF, describe each image with
-    Qwen (OpenRouter vision), embed the descriptions, and upsert them
+    the LLM (OpenRouter vision), embed the descriptions, and upsert them
     into the same Pinecone namespace/doc_id as the text chunks.
 
     Returns the number of image description vectors added.
@@ -861,38 +840,6 @@ async def list_pdfs(
     return {"pdfs": docs}
 
 
-# ── PATCH /pdfs/{doc_id}/firebase-url ────────────────────────────────────
-from pydantic import BaseModel as _BaseModel
-
-class _FirebaseUrlBody(_BaseModel):
-    firebase_pdf_url: str
-
-@router.patch("/pdfs/{doc_id}/firebase-url")
-async def save_pdf_firebase_url(
-    doc_id: str,
-    body: _FirebaseUrlBody,
-    authorization: Optional[str] = Header(None),
-):
-    """
-    Called by the frontend after uploading the raw PDF file to Firebase Storage.
-    Saves the permanent download URL to MongoDB so the PDF can be re-downloaded later.
-    """
-    from chat import get_current_user
-    user_id, _ = await get_current_user(authorization)
-
-    doc = await pdf_docs_col.find_one({"doc_id": doc_id, "user_id": user_id})
-    if not doc:
-        raise HTTPException(status_code=404, detail="PDF not found or access denied")
-
-    await pdf_docs_col.update_one(
-        {"doc_id": doc_id, "user_id": user_id},
-        {"$set": {"firebase_pdf_url": body.firebase_pdf_url}},
-    )
-    print(f"[RAG] Firebase PDF URL saved for doc_id={doc_id}: {body.firebase_pdf_url[:60]}...")
-    await refresh_storage_used(user_id)
-    return {"status": "ok"}
-
-
 # ── DELETE /pdfs/{doc_id} ──────────────────────────────────────────────────────
 @router.delete("/pdfs/{doc_id}")
 async def delete_pdf(
@@ -908,8 +855,7 @@ async def delete_pdf(
         so that an identical PDF uploaded to any future notebook can skip
         re-embedding entirely (zero Pinecone write-units reused).
       • Only the single pdf_docs MongoDB row for *this* notebook is removed.
-      • The firebase_pdf_url is returned to the frontend so it can delete
-        the raw PDF file from Firebase Storage (storage cost, not compute).
+      • The raw PDF file is deleted from Cloudflare R2 (storage cost, not compute).
 
     Only the owning user can delete.
     """
@@ -927,7 +873,7 @@ async def delete_pdf(
     if not doc:
         raise HTTPException(status_code=404, detail="PDF not found or access denied")
 
-    firebase_pdf_url = doc.get("firebase_pdf_url", "")
+    pdf_url = doc.get("pdf_url", "")
 
     # ♻️  Pinecone vectors are intentionally preserved for deduplication reuse.
     #     If the same PDF is uploaded again (same sha-256 hash), the backend
@@ -941,18 +887,18 @@ async def delete_pdf(
     # Remove only this notebook's metadata row from MongoDB
     await pdf_docs_col.delete_one(query)
 
-    # The frontend deletes the shared Firebase file, so sibling rows (same doc_id,
-    # other notebooks) must stop pointing at it and stop counting toward usage.
-    if firebase_pdf_url:
+    # The file is shared by every notebook using this doc_id, so it is removed once and
+    # sibling rows (other notebooks) stop pointing at it and stop counting toward usage.
+    if pdf_url:
+        await r2.delete_url(pdf_url)
         await pdf_docs_col.update_many(
-            {"doc_id": doc_id, "user_id": user_id}, {"$set": {"firebase_pdf_url": ""}}
+            {"doc_id": doc_id, "user_id": user_id}, {"$set": {"pdf_url": ""}}
         )
     await refresh_storage_used(user_id)
 
     return {
         "status":           "deleted",
         "doc_id":           doc_id,
-        "firebase_pdf_url": firebase_pdf_url,  # frontend uses this to delete from Firebase Storage
     }
 
 
@@ -961,7 +907,7 @@ async def cleanup_notebook_pdfs(notebook_id: str, user_id: str) -> list:
     """
     Called when an entire notebook is deleted.  Handles three resources:
 
-      Firebase Storage  → always collect URLs so the frontend can delete files
+      Cloudflare R2     → the PDF files are deleted right here
                           (storage is billed per byte; always clean up)
 
       Pinecone vectors  → NEVER deleted — permanently preserved so that an
@@ -974,7 +920,7 @@ async def cleanup_notebook_pdfs(notebook_id: str, user_id: str) -> list:
                           (notebook_id="__dedup__") instead of being deleted, so
                           the pdf_hash → doc_id mapping survives for future uploads.
 
-    Returns list[str] of firebase_pdf_urls so the frontend can call deleteObject().
+    Returns the list of PDF file URLs that were deleted from R2.
     """
     # 1. Fetch all PDF docs belonging to this notebook
     cursor = pdf_docs_col.find({"notebook_id": notebook_id, "user_id": user_id})
@@ -984,15 +930,15 @@ async def cleanup_notebook_pdfs(notebook_id: str, user_id: str) -> list:
         print(f"[RAG cleanup] No pdf_docs found for notebook {notebook_id}")
         return []
 
-    firebase_urls: list = []
+    file_urls: list = []
     anchor_ids: list = []  # _id's of rows to keep as dedup anchors
     removed_file_doc_ids: set = set()
 
     for doc in notebook_pdfs:
         doc_id = doc["doc_id"]
-        fb_url = doc.get("firebase_pdf_url", "")
-        if fb_url:
-            firebase_urls.append(fb_url)
+        file_url = doc.get("pdf_url", "")
+        if file_url:
+            file_urls.append(file_url)
             removed_file_doc_ids.add(doc_id)
 
         # Check if any OTHER notebook for this user still references this doc_id
@@ -1009,13 +955,13 @@ async def cleanup_notebook_pdfs(notebook_id: str, user_id: str) -> list:
             anchor_ids.append(doc["_id"])
 
     # 2. Convert last-reference rows into dedup anchors.
-    #    Clear firebase_pdf_url because the Firebase file is about to be removed.
+    #    Clear pdf_url because the stored file is about to be removed.
     if anchor_ids:
         await pdf_docs_col.update_many(
             {"_id": {"$in": anchor_ids}},
             {"$set": {
                 "notebook_id":      "__dedup__",  # sentinel — won't match any real notebook query
-                "firebase_pdf_url": "",           # Firebase file being deleted; URL no longer valid
+                "pdf_url": "",           # file being deleted; URL no longer valid
                 "dedup_anchor":     True,
             }},
         )
@@ -1024,12 +970,12 @@ async def cleanup_notebook_pdfs(notebook_id: str, user_id: str) -> list:
             f"(Pinecone vectors permanently preserved)"
         )
 
-    # 2b. The frontend deletes every collected Firebase file, so rows in other
+    # 2b. Every collected file is deleted from R2 below, so rows in other
     #     notebooks sharing those doc_ids no longer have a file to count.
     if removed_file_doc_ids:
         await pdf_docs_col.update_many(
             {"user_id": user_id, "doc_id": {"$in": list(removed_file_doc_ids)}},
-            {"$set": {"firebase_pdf_url": ""}},
+            {"$set": {"pdf_url": ""}},
         )
 
     # 3. Delete all remaining rows for this notebook (anchor rows were already
@@ -1037,7 +983,11 @@ async def cleanup_notebook_pdfs(notebook_id: str, user_id: str) -> list:
     result = await pdf_docs_col.delete_many({"notebook_id": notebook_id, "user_id": user_id})
     print(f"[RAG cleanup] Deleted {result.deleted_count} pdf_docs rows for notebook {notebook_id}")
 
-    return firebase_urls
+    # 4. Delete the PDF files from R2 (one file per doc_id, however many notebooks used it)
+    for url in dict.fromkeys(file_urls):
+        await r2.delete_url(url)
+
+    return file_urls
 
 
 async def cleanup_user_all_data(user_id: str) -> None:

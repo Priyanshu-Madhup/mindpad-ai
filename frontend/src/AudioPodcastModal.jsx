@@ -21,8 +21,7 @@ import {
   X, Podcast, Loader2, CheckCircle2, Download,
   BookmarkPlus, ChevronDown, ChevronUp, Volume2,
 } from 'lucide-react';
-import { storage } from './firebase.jsx';
-import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { uploadToStorage } from './r2.js';
 
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000';
 
@@ -80,7 +79,7 @@ export default function AudioPodcastModal({
   // Keep savedUrl in sync with prop
   useEffect(() => { if (existingUrl) setSavedUrl(existingUrl); }, [existingUrl]);
 
-  // Upload to Firebase Storage + PATCH MongoDB
+  // Upload to Cloudflare R2 (the user's audio-podcast folder) + PATCH MongoDB
   const save = async () => {
     if (!result?.audio_b64) return;
     setIsSaving(true);
@@ -89,18 +88,17 @@ export default function AudioPodcastModal({
       const arr = new Uint8Array(raw.length);
       for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i);
       const blob        = new Blob([arr], { type: 'audio/wav' });
-      const storagePath = `audio-podcasts/${user?.id}/${notebookId}/${Date.now()}.wav`;
-      const storageRef  = ref(storage, storagePath);
-      await uploadBytes(storageRef, blob, { contentType: 'audio/wav' });
-      const firebaseUrl = await getDownloadURL(storageRef);
+      const { url: storedUrl } = await uploadToStorage({
+        backendUrl: BACKEND_URL, getToken, kind: 'audio-podcast', file: blob, filename: 'podcast.wav', notebookId,
+      });
       const token       = await getToken();
       await fetch(`${BACKEND_URL}/notebooks/${notebookId}/audio-podcast`, {
         method:  'PATCH',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body:    JSON.stringify({ url: firebaseUrl, size: blob.size }),
+        body:    JSON.stringify({ url: storedUrl, size: blob.size }),
       });
-      setSavedUrl(firebaseUrl);
-      onSaved?.(notebookId, firebaseUrl);
+      setSavedUrl(storedUrl);
+      onSaved?.(notebookId, storedUrl);
     } catch (err) {
       alert(`Save failed: ${err.message}`);
     } finally {

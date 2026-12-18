@@ -4,7 +4,7 @@
  * Opened from the AI Studio "MindSpeak" tile. It is NOT a separate screen: the overlay is
  * transparent so the app's own background shows through, and App.jsx collapses the sidebars
  * and the chat bar into the point where the orb is born (data-ms-wrap elements). The orb
- * then rises slowly to the centre.
+ * then swells out of that point and rises to the centre.
  *
  * While mounted it keeps the mic open, detects when you start and stop talking, sends each
  * utterance to POST /mindspeak/turn and plays the reply as it streams back (sentence by
@@ -191,8 +191,14 @@ const rmsOf = (analyser, buf) => {
 };
 
 // ── Modal ─────────────────────────────────────────────────────────────────────
-const RISE_DELAY = 0.9;      // s — orb is born while the UI is still collapsing into it
-const UI_IN_DELAY = 2.7;     // s — controls and captions appear once the orb has settled
+// Shared with App.jsx, which runs the collapse of the chat bar and sidebars.
+export const MS_LINE_MS = 520;         // chat bar squeezes into a straight line
+export const MS_POINT_MS = 440;        // the line squeezes into a point
+export const MS_ORB_SHRINK_MS = 900;   // on close, the orb sinks back into a point
+const ORB_BIRTH = (MS_LINE_MS + MS_POINT_MS) / 1000;   // s — the point swells into the orb
+const ORB_RISE_DELAY = ORB_BIRTH + 0.35;               // s — it then rises to the centre
+const UI_IN_DELAY = ORB_RISE_DELAY + 2.0;              // s — controls and captions appear once the orb has settled
+const POINT_PX = 10;                                   // diameter of the point, matches App.jsx
 
 export default function MindSpeakModal({ notebookId, getToken, pdfIds = [], language = 'English', origin, onClose }) {
   const [phase, setPhaseState] = useState('starting');
@@ -201,6 +207,7 @@ export default function MindSpeakModal({ notebookId, getToken, pdfIds = [], lang
   const [muted, setMuted] = useState(false);
   const [notice, setNotice] = useState('');
   const [startY, setStartY] = useState(null);          // how far below its resting place the orb is born
+  const [dotScale, setDotScale] = useState(0.025);     // orb scale at which it is exactly the point
 
   const live = useRef({ phase: 'starting', level: 0 }); // read by the orb every frame
   const phaseRef = useRef('starting');
@@ -225,6 +232,7 @@ export default function MindSpeakModal({ notebookId, getToken, pdfIds = [], lang
     const r = slotRef.current?.getBoundingClientRect();
     const oy = origin?.y ?? window.innerHeight - 80;
     setStartY(r ? oy - (r.top + r.height / 2) : window.innerHeight * 0.35);
+    if (r?.width) setDotScale(POINT_PX / r.width);
   }, [origin]);
 
   // ── Playback ────────────────────────────────────────────────────────────────
@@ -652,13 +660,15 @@ export default function MindSpeakModal({ notebookId, getToken, pdfIds = [], lang
               data-ms-orb
               className="absolute inset-0 cursor-default focus:outline-none"
               aria-label={PHASE_LABEL[phase]}
-              initial={{ opacity: 0, scale: 0.1, y: startY }}
+              // Born as the point the chat bar collapsed into: first it swells in place, then rises.
+              initial={{ opacity: 0, scale: dotScale, y: startY }}
               animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, transition: { duration: 0.14 } }}   // the three blobs in App.jsx take over from here
+              // Closing: sinks back into that point; App.jsx then stretches it into the chat bar.
+              exit={{ scale: dotScale, y: startY, transition: { duration: MS_ORB_SHRINK_MS / 1000, ease: [0.65, 0, 0.35, 1] } }}
               transition={{
-                opacity: { duration: 0.7, delay: 0.45 },
-                scale:   { duration: 2.1, delay: 0.45, ease: [0.22, 1, 0.36, 1] },
-                y:       { duration: 2.6, delay: RISE_DELAY, ease: [0.45, 0, 0.15, 1] },
+                opacity: { duration: 0.01, delay: ORB_BIRTH },
+                scale:   { duration: 1.7, delay: ORB_BIRTH, ease: [0.22, 1, 0.36, 1] },
+                y:       { duration: 2.2, delay: ORB_RISE_DELAY, ease: [0.45, 0, 0.15, 1] },
               }}
             >
               <Orb live={live} />

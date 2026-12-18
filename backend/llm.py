@@ -1,11 +1,12 @@
 """
 llm.py — single gateway to OpenRouter for every LLM / vision / image / TTS call.
 
-  Text + vision : OPENROUTER_MODEL        (default qwen/qwen3.7-flash)
-  Image gen     : OPENROUTER_IMAGE_MODEL  (default openai/gpt-image-2)
-  Text-to-speech: OPENROUTER_TTS_MODEL    (default hexgrad/kokoro-82m)
+  Text + vision : OPENROUTER_MODEL
+  Image gen     : OPENROUTER_IMAGE_MODEL
+  Text-to-speech: OPENROUTER_TTS_MODEL   (+ OPENROUTER_TTS_VOICE)
+  Speech-to-text: OPENROUTER_STT_MODEL
 
-Groq is still used for Whisper speech-to-text only (see chat.py /transcribe).
+Model names are never hardcoded: every one comes from the backend .env.
 """
 
 import io
@@ -22,12 +23,20 @@ from openai import AsyncOpenAI
 load_dotenv()
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-LLM_MODEL = os.environ.get("OPENROUTER_MODEL", "qwen/qwen3.7-flash")
-IMAGE_MODEL = os.environ.get("OPENROUTER_IMAGE_MODEL", "openai/gpt-image-2")
-TTS_MODEL = os.environ.get("OPENROUTER_TTS_MODEL", "hexgrad/kokoro-82m")
-TTS_VOICE = os.environ.get("OPENROUTER_TTS_VOICE", "af_heart")
+LLM_MODEL = os.environ.get("OPENROUTER_MODEL", "")
+IMAGE_MODEL = os.environ.get("OPENROUTER_IMAGE_MODEL", "")
+TTS_MODEL = os.environ.get("OPENROUTER_TTS_MODEL", "")
+TTS_VOICE = os.environ.get("OPENROUTER_TTS_VOICE", "")
+STT_MODEL = os.environ.get("OPENROUTER_STT_MODEL", "")
 
-TTS_SAMPLE_RATE = 24000  # Kokoro native rate; OpenRouter "pcm" is 16-bit mono LE
+TTS_SAMPLE_RATE = 24000  # OpenRouter "pcm" output is 16-bit mono little-endian at 24 kHz
+
+
+def _require(value: str, env_name: str) -> str:
+    """Return a model name read from .env, or fail with a clear message if it is unset."""
+    if not value:
+        raise RuntimeError(f"{env_name} is not set in the backend .env")
+    return value
 _TTS_CHUNK_CHARS = 1500
 
 _API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
@@ -46,12 +55,12 @@ _client = AsyncOpenAI(
 
 async def llm_complete(**kwargs):
     """
-    OpenRouter chat completion with the shared Qwen model.
+    OpenRouter chat completion with the shared text model (OPENROUTER_MODEL).
     Accepts the usual OpenAI kwargs (messages, temperature, max_tokens, stream, ...).
     Reasoning is switched off unless the caller passes its own extra_body, so short
     JSON / classification replies are not eaten by thinking tokens.
     """
-    kwargs.setdefault("model", LLM_MODEL)
+    kwargs.setdefault("model", _require(LLM_MODEL, "OPENROUTER_MODEL"))
     kwargs.setdefault("extra_body", {"reasoning": {"enabled": False}})
     return await _client.chat.completions.create(**kwargs)
 
@@ -69,7 +78,7 @@ async def generate_image_bytes(
     rejects it the request is retried without it.
     """
     # Dedicated image endpoint: chat/completions rejects pure image-generation models.
-    payload: dict = {"model": IMAGE_MODEL, "prompt": prompt, "n": 1}
+    payload: dict = {"model": _require(IMAGE_MODEL, "OPENROUTER_IMAGE_MODEL"), "prompt": prompt, "n": 1}
     if references:
         payload["input_references"] = [
             {
@@ -118,12 +127,14 @@ def _split_for_tts(text: str) -> List[str]:
 
 
 async def synthesize_wav(text: str, voice: str = "", speed: Optional[float] = None, model: str = "") -> bytes:
-    """Text-to-speech via OpenRouter Kokoro. Returns WAV container bytes."""
+    """Text-to-speech via OpenRouter. Returns WAV container bytes."""
     clean = re.sub(r"<[^>]+>", " ", text)
     clean = re.sub(r"\s+", " ", clean).strip()
     if not clean:
         raise ValueError("No text to synthesise")
 
+    model = _require(model or TTS_MODEL, "OPENROUTER_TTS_MODEL")
+    voice = voice or TTS_VOICE
     pcm = b""
     async with httpx.AsyncClient(timeout=180) as http:
         for chunk in _split_for_tts(clean):
@@ -131,9 +142,9 @@ async def synthesize_wav(text: str, voice: str = "", speed: Optional[float] = No
                 f"{OPENROUTER_BASE_URL}/audio/speech",
                 headers=_HEADERS,
                 json={
-                    "model": model or TTS_MODEL,
+                    "model": model,
                     "input": chunk,
-                    "voice": voice or TTS_VOICE,
+                    **({"voice": voice} if voice else {}),
                     "response_format": "pcm",
                     **({"speed": speed} if speed else {}),
                 },
@@ -149,3 +160,20 @@ async def synthesize_wav(text: str, voice: str = "", speed: Optional[float] = No
         wf.setframerate(TTS_SAMPLE_RATE)
         wf.writeframes(pcm)
     return buf.getvalue()
+
+
+async def transcribe_audio(audio_bytes: bytes, filename: str = "recording.webm", language: str = "") -> str:
+    """Speech-to-text via OpenRouter (/audio/transcriptions). Returns the transcript text."""
+    model = _require(STT_MODEL, "OPENROUTER_STT_MODEL")
+    ext = os.path.splitext(filename or "")[1].lstrip(".").lower() or "webm"
+    payload: dict = {
+        "model": model,
+        "input_audio": {"data": base64.b64encode(audio_bytes).decode(), "format": ext},
+    }
+    if language:
+        payload["language"] = language
+    async with httpx.AsyncClient(timeout=120) as http:
+        resp = await http.post(f"{OPENROUTER_BASE_URL}/audio/transcriptions", json=payload, headers=_HEADERS)
+    if resp.status_code >= 400:
+        raise ValueError(f"OpenRouter STT error {resp.status_code}: {resp.text[:300]}")
+    return (resp.json().get("text") or "").strip()

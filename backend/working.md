@@ -4,10 +4,10 @@ A file-by-file guide to the FastAPI backend: what every file is for and what eac
 
 **Conventions**
 
-- **Entry point:** `main.py` starts Uvicorn on `chat:app`. `chat.py` is the FastAPI app; every other module exposes an `APIRouter` that `chat.py` mounts with `app.include_router(...)`.
+- **Entry point:** `main.py` starts Uvicorn on `chat:app` (on Render the start command is `uvicorn chat:app --host 0.0.0.0 --port $PORT`). `chat.py` is the FastAPI app; every other module exposes an `APIRouter` that `chat.py` mounts with `app.include_router(...)`.
 - **Auth:** every protected route reads `Authorization: Bearer <Clerk JWT>` and resolves a `user_id`. Each router keeps its own tiny auth helper (`_auth`, `_get_current_user`) that wraps `chat.get_current_user()` or decodes the JWT directly.
-- **Data stores:** MongoDB (collections `notebooks`, `pdf_docs`, `users_meta`, `notifications`, `coupons`, `deep_research_docs`, `notion_connections`), Pinecone (index `mindpad-ai`, namespaces `{user_id}` and `{user_id}_dr`), Firebase Storage (files uploaded by the browser, or by the backend for visual-podcast MP4s).
-- **Models:** all LLM / vision / image / TTS calls go through OpenRouter via `llm.py`. Groq is used only for Whisper transcription.
+- **Data stores:** MongoDB (collections `notebooks`, `pdf_docs`, `users_meta`, `notifications`, `coupons`, `deep_research_docs`, `notion_connections`), Pinecone (index `mindpad-ai`, namespaces `{user_id}` and `{user_id}_dr`), Cloudflare R2 (all files are uploaded through the backend into per-user folders).
+- **Models:** all LLM / vision / image / TTS / speech-to-text calls go through OpenRouter via `llm.py`; model IDs and voices come only from environment variables.
 - **Naming:** a leading underscore (`_name`) marks a module-private helper. Functions with a router decorator are HTTP endpoints; the route is shown in brackets.
 - **`_Stripper` / `_strip_html`:** several files carry the same small `HTMLParser` subclass (`__init__`, `handle_data`, `get_text`) that turns stored HTML summaries into plain text. It is documented once under `audio_podcast.py` and referred to afterwards.
 
@@ -21,7 +21,9 @@ Launcher only; it has no functions. When run directly (`python main.py`) it read
 
 ## chat.py — main FastAPI app
 
-Creates the `app`, sets up CORS, mounts all other routers, opens the MongoDB connection (`notebooks_col`, `notifications_col`, `users_meta_col`), and holds core features: auth, notebooks CRUD, chat streaming, mind map, insight canvas, TTS, STT, notifications, broadcast email, and the Clerk webhook.
+Creates the `app`, sets up CORS, mounts all other routers, opens the MongoDB connection (`notebooks_col`, `notifications_col`, `users_meta_col`), and holds the core features: auth, notebooks CRUD, chat streaming, insight canvas, TTS, STT, notifications, broadcast email, and the Clerk webhook. Mind Map, MindSpeak, Quiz and the other AI Studio tools live in their own modules below.
+
+**CORS:** `ALLOWED_ORIGINS` (comma-separated) is cleaned up at startup — quotes, spaces and trailing slashes are stripped, `FRONTEND_URL` is always allowed, and the result is logged as `[CORS] allowed origins: [...]`. A preflight from an origin that is not listed is answered with `400 Bad Request`.
 
 ### Email / image generation
 | Function | What it does |
@@ -66,7 +68,7 @@ Creates the `app`, sets up CORS, mounts all other routers, opens the MongoDB con
 | `rename_notebook(id, body)` `[PATCH /notebooks/{id}]` | Renames a notebook. |
 | `delete_notebook(id)` `[DELETE /notebooks/{id}]` | Deletes a notebook, cleans up its PDFs / vectors (`cleanup_notebook_pdfs`) and refreshes storage usage. |
 | `get_history(id)` `[GET /history/{id}]` | Returns the notebook's saved chat messages. |
-| `save_insight_canvas_url(id, body)` `[PATCH .../insight-canvas]` | Saves the Insight Canvas Firebase URL and file size. |
+| `save_insight_canvas_url(id, body)` `[PATCH .../insight-canvas]` | Saves the Insight Canvas R2 URL and file size (validates ownership, discards the previous file). |
 | `save_video_suggestions_data(id, body)` `[PATCH .../video-suggestions]` | Saves videos, queries and topic. |
 | `save_flashcards_data(id, body)` `[PATCH .../flashcards]` | Saves the flashcard deck. |
 | `save_quiz_data(id, body)` `[PATCH .../quiz]` | Saves quiz questions, evaluations and progress. |
@@ -74,7 +76,7 @@ Creates the `app`, sets up CORS, mounts all other routers, opens the MongoDB con
 ### AI features
 | Function | What it does |
 |---|---|
-| `transcribe_audio(audio)` `[POST /transcribe]` | Sends uploaded audio to Groq Whisper (`whisper-large-v3-turbo`) in a worker thread (inner `_transcribe`). |
+| `transcribe_audio(audio)` `[POST /transcribe]` | Sends uploaded audio to the OpenRouter STT model via `llm.transcribe_audio` (imported as `stt_transcribe`). |
 | `fetch_web_results(query, num_results)` | Calls Serper.dev and formats the featured snippet, knowledge-graph text and top organic results as a context block. |
 | `chat(request)` `[POST /chat]` | The main chat endpoint. Gathers context (PDF RAG, web search, deep research), picks the normal or Research-Mode system prompt and language, builds multimodal input if an image is attached, and streams the answer as SSE. Inner `stream_response()` produces the stream; inner `save_to_db()` persists the conversation as an independent task so it survives client disconnects. |
 | `generate_insight_canvas(body)` `[POST /insight-canvas]` | Retrieves top RAG chunks, has the LLM write a 16:9 infographic prompt (inner `_generate_image_prompt`), renders it with the image model, and returns a base64 data URL. |
@@ -90,7 +92,7 @@ One place for every model call so keys, defaults and request quirks live togethe
 | `llm_complete(**kwargs)` | Chat completion against the shared Qwen model (text and vision). Accepts the usual OpenAI-style kwargs (messages, max_tokens, temperature…). |
 | `generate_image_bytes(prompt, references, aspect_ratio)` | Calls OpenRouter's `/images` endpoint with `gpt-image-2`; optionally passes reference images for editing and an aspect-ratio hint (retried without the hint if rejected). Returns `(image_bytes, mime_type)`. |
 | `_split_for_tts(text)` | Splits text on sentence boundaries into pieces under the TTS character limit. |
-| `synthesize_wav(text, voice, speed)` | Runs Kokoro-82M through OpenRouter's `/audio/speech` for each piece, joins the raw PCM and wraps it in a WAV container. |
+| `synthesize_wav(text, voice, speed, model)` | Runs a TTS model (default Kokoro-82M; pass `model` for another, `speed` where supported) through OpenRouter's `/audio/speech` for each piece, joins the raw PCM and wraps it in a WAV container. |
 
 ---
 
@@ -111,12 +113,11 @@ Handles PDF upload, chunking, embedding, summaries, retrieval, and cleanup. Rout
 | `upload_pdf(file, ...)` `[POST /upload-pdf]` | Full ingestion: storage-cap check (413 if exceeded) → SHA-256 dedup → text extraction → token count → chunking → embedding → Pinecone upsert → `pdf_docs` row → summary and auto-rename. |
 | `extract_and_index_images(pdf_bytes, ...)` | Pulls images out of a PDF with PyMuPDF, describes each with the vision model, and indexes the descriptions so figures are searchable. |
 | `list_pdfs(notebook_id)` `[GET /pdfs/{notebook_id}]` | Lists a notebook's PDFs. |
-| `save_pdf_firebase_url(doc_id, body)` `[PATCH /pdfs/{doc_id}/firebase-url]` | Stores the Firebase URL of the raw PDF after the browser uploads it. |
+| `upload_pdf` also stores `pdf_url` | The raw PDF is uploaded to R2 via `POST /storage/upload`, which links the URL to the `pdf_docs` rows. |
 | `delete_pdf(doc_id)` `[DELETE /pdfs/{doc_id}]` | Removes a PDF from a notebook; deletes vectors only if no other notebook references it. |
 | `cleanup_notebook_pdfs(notebook_id, user_id)` | On notebook deletion, deletes or promotes its PDFs to dedup anchors (`notebook_id="__dedup__"`) so re-uploads are instant. |
 | `cleanup_user_all_data(user_id)` | On account deletion, wipes the user's `pdf_docs` and both Pinecone namespaces. |
 
-`_FirebaseUrlBody` is the request model for the Firebase-URL endpoint.
 
 ---
 
@@ -137,7 +138,7 @@ Serper → Firecrawl → chunk → embed → Pinecone `{user}_dr`.
 
 ## notion.py — Notion integration (prefix `/notion`)
 
-OAuth 2.0 connection plus syncing Notion pages into notebooks / the RAG index.
+OAuth 2.0 connection plus syncing Notion pages into notebooks / the RAG index. Tokens are stored per Clerk `user_id` in `notion_connections`. Needs `NOTION_CLIENT_ID`, `NOTION_CLIENT_SECRET`, `NOTION_REDIRECT_URI` (`https://<backend>/notion/callback`, must match the Notion developer portal), `NOTION_STATE_SECRET` and `FRONTEND_URL` (no trailing slash — users are redirected there with `?notion=connected` or `?notion=error&reason=...`).
 
 | Function | What it does |
 |---|---|
@@ -158,7 +159,7 @@ OAuth 2.0 connection plus syncing Notion pages into notebooks / the RAG index.
 | `notion_callback(code, state, error)` `[GET /callback]` | Unauthenticated redirect target: validates state, exchanges the code, stores tokens, redirects back to the frontend. |
 | `notion_disconnect()` `[DELETE /disconnect]` | Deletes the connection and purges Notion RAG data. |
 | `notion_list_pages()` `[GET /pages]` | Lists pages and databases the user shared with the integration. |
-| `notion_sync_page(body)` `[POST /sync]` | Fetches a page and indexes it (or attaches it) in the chosen notebook, refreshing tokens if needed. |
+| `notion_sync_page(body)` `[POST /sync]` | Fetches a page's blocks (refreshing the token once on a 401; 404 if the page is not shared with the integration), then either creates / updates a dedicated notebook for it or, when `notebook_id` is given, adds it as a source to that notebook (ownership checked). Old vectors for the page are cleared first, an intro message is added, and the plain text is indexed with `_index_notion_to_rag`. |
 | `cleanup_notion_connection(user_id)` | Called on account deletion to drop tokens and RAG data. |
 
 ---
@@ -185,7 +186,7 @@ Request models: `CouponRequest`, `CouponResponse`, `CreateCouponRequest`, `Creat
 
 ## storage.py — storage tracking and deletion
 
-Keeps `users_meta.storage_used_bytes` / `storage_breakdown` up to date from sizes stored in MongoDB (no Firebase calls) and exposes delete endpoints.
+Keeps `users_meta.storage_used_bytes` / `storage_breakdown` up to date from sizes stored in MongoDB (no R2 calls), accepts uploads to Cloudflare R2 (`POST /storage/upload`) and exposes delete endpoints.
 
 | Function | What it does |
 |---|---|
@@ -194,10 +195,9 @@ Keeps `users_meta.storage_used_bytes` / `storage_breakdown` up to date from size
 | `refresh_storage_used(user_id)` | Recomputes and persists the tracked variable; never raises, so callers can fire and forget. |
 | `_summary_payload(bd)` | Shapes the breakdown for the API response. |
 | `get_storage_summary()` `[GET /storage/summary]` | Fast read of the tracked variable (nulls until first computed). |
-| `sync_storage_sizes(body)` `[POST /storage/sync]` | One-time backfill of file sizes measured client-side from Firebase metadata. |
 | `get_storage_usage()` `[GET /storage/usage]` | Lists PDFs, canvases, and all AI Studio items with sizes, and refreshes the variable. |
 | `_count_nodes(node)` | Recursively counts mind-map nodes for display. |
-| `delete_pdf_storage(doc_id)` `[DELETE /storage/pdf/{doc_id}]` | Deletes every `pdf_docs` row for the doc and returns the Firebase URL for client-side removal. |
+| `delete_pdf_storage(doc_id)` `[DELETE /storage/pdf/{doc_id}]` | Deletes every `pdf_docs` row for the doc and the PDF file in R2. |
 | `delete_canvas_storage` / `delete_mind_map_storage` / `delete_flashcards_storage` / `delete_quiz_storage` / `delete_video_suggestions_storage` / `delete_audio_podcast_storage` / `delete_visual_podcast_storage` `[DELETE /storage/<feature>/{notebook_id}]` | Each clears that feature's field(s) from the notebook and refreshes usage. |
 
 Request models: `_SyncItem`, `_SyncBody`.
@@ -218,7 +218,7 @@ RAG → lecture script → humanised narration → Kokoro TTS → WAV.
 | `_humanise_script(lecture_script)` | Pass 2: rewrites it as warm spoken narration; falls back to pass 1 on failure. |
 | `_tts(text)` | `llm.synthesize_wav()` with a 5,000-char cap. |
 | `generate_audio_podcast(body)` `[POST /audio-podcast]` | Runs the full pipeline; returns `{audio_b64, script, topic, word_count}`. |
-| `save_audio_podcast_url(id, body)` `[PATCH /notebooks/{id}/audio-podcast]` | Stores the Firebase URL and size. |
+| `save_audio_podcast_url(id, body)` `[PATCH /notebooks/{id}/audio-podcast]` | Stores the R2 URL and size. |
 | `delete_audio_podcast_url(id)` `[DELETE /notebooks/{id}/audio-podcast]` | Clears them. |
 
 Request models: `AudioPodcastRequest`, `SaveAudioPodcastUrl`.
@@ -227,7 +227,7 @@ Request models: `AudioPodcastRequest`, `SaveAudioPodcastUrl`.
 
 ## visual_podcast.py — Visual Podcast (SSE)
 
-Theme → per-slide text → image-model slide → TTS → MP4 → Firebase.
+Theme → per-slide text → image-model slide → TTS → MP4 → R2.
 
 | Function | What it does |
 |---|---|
@@ -243,7 +243,7 @@ Theme → per-slide text → image-model slide → TTS → MP4 → Firebase.
 | `_gen_heading(body, slide_num, total)` | LLM writes a slide heading. |
 | `_decide_theme(ctx, topic, style_notes)` | LLM decides one shared visual theme for the whole deck (default theme on failure). |
 | `_enhance_slide(img_path, blank_path, heading, body, slide_num, total, theme, anchor)` | Image model composes the entire slide on the template following the theme; inner `_normalise` resizes to 1280×720 (letterboxed). Failures keep the Pillow version. |
-| `_upload_to_firebase(mp4_bytes, user_id, notebook_id)` | Uploads the MP4 via Firebase's REST API. |
+| `_upload_video(mp4_bytes, user_id, notebook_id)` | Uploads the MP4 to R2 under the user's folder. |
 | `generate_visual_podcast(body)` `[POST /visual-podcast/generate]` | Returns an SSE stream (`progress`, `done`, `error`). Inner `event_stream()` runs the pipeline; `build_slide(n, anchor)` makes one slide (text → heading → plain slide → image edit → TTS); `progress_event` / `stage_message` produce the user-facing progress lines. Slide 1 runs alone to become the style anchor, then slides 2…N run in parallel (`VISUAL_PODCAST_PARALLEL`). |
 | `save_visual_podcast_url(id, body)` `[PATCH /notebooks/{id}/visual-podcast]` | Stores URL and size. |
 | `delete_visual_podcast_url(id)` `[DELETE /notebooks/{id}/visual-podcast]` | Clears them. |
@@ -260,10 +260,8 @@ Hands-free voice chat with Midy. One spoken turn is streamed back as Server-Sent
 |---|---|
 | `_auth(authorization)` | Resolves the `user_id` through `chat.get_current_user()`. |
 | `_oid(notebook_id)` | Parses a notebook id into an `ObjectId`; 400 if invalid. |
-| `_sse(payload)` | Formats a dict as one `data: {json}
-
-` SSE frame. |
-| `_transcribe(audio_bytes, filename)` | Groq Whisper (`whisper-large-v3-turbo`) in a worker thread; returns the transcript. |
+| `_sse(payload)` | Formats a dict as one Server-Sent Events frame: `data: <json>` followed by a blank line. |
+| `_transcribe(audio_bytes, filename)` | OpenRouter STT via `llm.transcribe_audio`; returns the transcript. |
 | `_speakable(text)` | Strips markdown, HTML, code and citation markers so the TTS voice never reads symbols aloud. |
 | `_pop_sentences(buffer, first)` | Splits streamed text into finished sentences plus the unfinished tail. The first chunk is released early at a comma once long enough, so audio starts sooner. |
 | `_pieces(sentence)` | Splits a very long sentence into ≤300-character pieces on word boundaries so no single TTS call runs long. |

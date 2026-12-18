@@ -9,20 +9,20 @@ Pipeline (generation):
   3. Retrieve top-5 Pinecone chunks for broad topic query.
   4. Combine summaries + chunks → rich context.
   5. Fail-fast HTTP 422 if context is empty.
-  6. GPT-OSS-20B generates N questions (difficulty-aware) as strict JSON array.
+  6. the LLM generates N questions (difficulty-aware) as strict JSON array.
   7. Return { questions, topic, num_questions, difficulty }.
 
 Pipeline (evaluation):
   1. Auth — Clerk JWT.
   2. Receive { question, correct_context, user_answer, difficulty }.
-  3. GPT-OSS-20B evaluates the answer → { score, strengths, weaknesses, model_answer }.
+  3. the LLM evaluates the answer → { score, strengths, weaknesses, model_answer }.
   4. Return the evaluation JSON.
 """
 
 import os
 import re as _re
 import json as _json
-from html.parser import HTMLParser
+from htmlutil import strip_html
 from typing import List, Optional, Tuple
 
 from fastapi import APIRouter, Header, HTTPException
@@ -64,27 +64,6 @@ async def _get_current_user(authorization: Optional[str]):
     return await get_current_user(authorization)
 
 
-# ── HTML stripper ─────────────────────────────────────────────────────────────
-class _Stripper(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self._parts: List[str] = []
-
-    def handle_data(self, data: str):
-        t = data.strip()
-        if t:
-            self._parts.append(t)
-
-    def get_text(self) -> str:
-        return " ".join(self._parts)
-
-
-def _strip_html(html: str) -> str:
-    s = _Stripper()
-    s.feed(html)
-    return s.get_text()
-
-
 # ── Fetch PDF summaries from MongoDB ─────────────────────────────────────────
 async def _fetch_summaries(
     user_id: str, notebook_id: str, doc_ids: List[str]
@@ -105,7 +84,7 @@ async def _fetch_summaries(
         raw = doc.get("summary", "")
         if not raw:
             continue
-        plain = _strip_html(raw)[:800]
+        plain = strip_html(raw)[:800]
         if plain:
             parts.append(f"[{name}]: {plain}")
             names.append(name)

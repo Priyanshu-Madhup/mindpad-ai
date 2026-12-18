@@ -7,26 +7,24 @@ Pipeline per request:
   1. Auth — Clerk JWT via get_current_user().
   2. Fetch up to 5 PDF summaries from MongoDB pdf_docs.
   3. For each slide (sequential):
-     a. LLM (Qwen via OpenRouter) → body paragraph (one call per slide).
-     b. LLM (Qwen via OpenRouter) → heading derived from body.
+     a. LLM (OpenRouter) → body paragraph (one call per slide).
+     b. LLM (OpenRouter) → heading derived from body.
      c. Pillow              → overlay text on PNG template → temp PNG.
      c2. Image model (OpenRouter) → composes the whole slide (text, layout, visuals) on the
          blank template; one LLM-decided theme is shared by all slides. The Pillow slide
          from (c) is only the fallback if this call fails.
-     d. Kokoro-82M TTS (OpenRouter) → 24 kHz mono PCM → WAV bytes.
+     d. TTS model (OpenRouter) → 24 kHz mono PCM → WAV bytes.
   4. MoviePy — concatenate all (image + audio) pairs into final MP4.
-  5. Upload MP4 to Firebase Storage via REST API → get download URL.
+  5. Upload the MP4 to Cloudflare R2 (the user's visual-podcast folder) → get its public URL.
   6. Stream SSE events throughout:
        event: progress  — after each slide { slide, total, heading }
-       event: done      — { url, slides, topic } with Firebase download URL
+       event: done      — { url, size, slides, topic } with the R2 public URL
        event: error     — { detail } on failure
 
 This SSE approach keeps the Railway HTTP connection alive during the long
 generation (7–10 min), avoiding the 60-second request timeout.
 
-Required env vars (backend):
-  FIREBASE_API_KEY          — same as VITE_FIREBASE_API_KEY on frontend
-  FIREBASE_STORAGE_BUCKET   — e.g. my-project.appspot.com
+Required env vars (backend): the R2_* settings documented in r2.py.
 
 Template : backend/assets/ppt_mindpad.png  (user-supplied, 1280×720 recommended)
            Falls back to a plain dark-navy canvas if the file is absent.
@@ -37,23 +35,21 @@ import io
 import os
 import re
 import json
-import base64
 import asyncio
 import time
 import shutil
 import tempfile
-import urllib.parse
 from datetime import datetime, timezone
-from html.parser import HTMLParser
+from htmlutil import strip_html
 from pathlib import Path
 from typing import AsyncGenerator, List, Optional, Tuple
 
-import httpx
 from fastapi import APIRouter, Header, HTTPException
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from llm import llm_complete, synthesize_wav, generate_image_bytes
-from storage import refresh_storage_used
+from storage import refresh_storage_used, discard_replaced_file
+import r2
 from motor.motor_asyncio import AsyncIOMotorClient
 from bson import ObjectId
 from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -91,23 +87,6 @@ class SaveVisualPodcastUrl(BaseModel):
 async def _auth(authorization: Optional[str]) -> Tuple[str, str]:
     from chat import get_current_user
     return await get_current_user(authorization)
-
-# ── HTML stripper ─────────────────────────────────────────────────────────────
-class _Stripper(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self._p: List[str] = []
-    def handle_data(self, data: str):
-        t = data.strip()
-        if t:
-            self._p.append(t)
-    def get_text(self) -> str:
-        return " ".join(self._p)
-
-def _strip_html(html: str) -> str:
-    s = _Stripper()
-    s.feed(html)
-    return s.get_text()
 
 # ── Font helpers ──────────────────────────────────────────────────────────────
 # System fonts checked in order — Linux paths for Railway, Windows for local dev.
@@ -264,7 +243,7 @@ def _render_slide_sync(
 
     img.convert("RGB").save(out_path, "PNG")
 
-# ── Kokoro TTS (OpenRouter) ───────────────────────────────────────────────────
+# ── TTS (OpenRouter) ───────────────────────────────────────────────────
 async def _tts(text: str) -> bytes:
     return await synthesize_wav(text[:5000])
 
@@ -323,7 +302,7 @@ async def _fetch_summaries(
     parts: List[str] = []
     names: List[str] = []
     for d in docs:
-        txt = _strip_html(d.get("summary", ""))[:800]
+        txt = strip_html(d.get("summary", ""))[:800]
         if txt:
             parts.append(f"[{d.get('name', 'Document')}]: {txt}")
             names.append(d.get("name", "Document"))
@@ -481,46 +460,17 @@ async def _enhance_slide(
         return None
 
 
-# ── Firebase Storage upload helper ────────────────────────────────────────────
-async def _upload_to_firebase(mp4_bytes: bytes, user_id: str, notebook_id: str) -> str:
+# ── Cloudflare R2 upload helper ───────────────────────────────────────────────
+async def _upload_video(mp4_bytes: bytes, user_id: str, notebook_id: str) -> str:
     """
-    Upload mp4_bytes to Firebase Storage via the REST API using the public
-    API key (same one the frontend uses).  Returns the download URL.
-
-    Requires env vars:
-      FIREBASE_API_KEY          — Firebase web API key
-      FIREBASE_STORAGE_BUCKET   — e.g. "my-project.appspot.com"
+    Store the MP4 in the user's visual-podcast folder in Cloudflare R2
+    (users/{user}/visual-podcast/{notebook}/{timestamp}.mp4) and return its public URL.
+    The frontend then saves the URL, which removes the notebook's previous video.
     """
-    api_key = os.environ.get("FIREBASE_API_KEY", "")
-    bucket  = os.environ.get("FIREBASE_STORAGE_BUCKET", "")
-    if not api_key or not bucket:
-        raise RuntimeError(
-            "FIREBASE_API_KEY and FIREBASE_STORAGE_BUCKET must be set for backend upload."
-        )
-
-    object_name = f"visual-podcasts/{user_id}/{notebook_id}/{int(datetime.now(timezone.utc).timestamp() * 1000)}.mp4"
-    encoded     = urllib.parse.quote(object_name, safe="")
-    upload_url  = (
-        f"https://firebasestorage.googleapis.com/v0/b/{bucket}/o"
-        f"?uploadType=media&name={encoded}&key={api_key}"
-    )
-
-    async with httpx.AsyncClient(timeout=120) as client:
-        r = await client.post(
-            upload_url,
-            content=mp4_bytes,
-            headers={"Content-Type": "video/mp4"},
-        )
-        r.raise_for_status()
-        data  = r.json()
-        token = data.get("downloadTokens", "")
-
-    download_url = (
-        f"https://firebasestorage.googleapis.com/v0/b/{bucket}/o"
-        f"/{encoded}?alt=media&token={token}"
-    )
-    print(f"[VisualPodcast] Uploaded to Firebase: {object_name}")
-    return download_url
+    key = r2.build_key(user_id, "visual-podcast", notebook_id, r2.timestamped("mp4"))
+    url = await r2.upload_bytes(key, mp4_bytes, "video/mp4")
+    print(f"[VisualPodcast] Uploaded to R2: {key}")
+    return url
 
 
 # ── Main generation route (SSE streaming) ──────────────────────────────────────
@@ -532,7 +482,7 @@ async def generate_visual_podcast(
     """
     Returns a text/event-stream response.  Each event is a JSON object:
       { "type": "progress", "slide": N, "total": M, "heading": "..." }
-      { "type": "done",     "url": "https://firebasestorage...", "slides": [...], "topic": "..." }
+      { "type": "done",     "url": "https://<r2-public-url>/users/...", "slides": [...], "topic": "..." }
       { "type": "error",    "detail": "..." }
 
     Streaming keeps the Railway HTTP connection alive during the long
@@ -656,12 +606,12 @@ async def generate_visual_podcast(
             print(f"[VisualPodcast] MP4 built — {len(mp4_bytes)//1024} KB, {num} slides")
             yield progress_event(num, "Saving your video…")
 
-            # 7. Upload to Firebase, get download URL
-            firebase_url = await _upload_to_firebase(mp4_bytes, user_id, body.notebook_id)
+            # 7. Upload to Cloudflare R2, get the public URL
+            video_url = await _upload_video(mp4_bytes, user_id, body.notebook_id)
 
             # ── Final done event ──────────────────────────────────────────────
             yield (
-                f"data: {json.dumps({'type': 'done', 'url': firebase_url, 'size': len(mp4_bytes), 'slides': meta, 'topic': topic})}"
+                f"data: {json.dumps({'type': 'done', 'url': video_url, 'size': len(mp4_bytes), 'slides': meta, 'topic': topic})}"
                 "\n\n"
             )
 
@@ -684,7 +634,7 @@ async def generate_visual_podcast(
     )
 
 
-# ── Save Firebase URL route ────────────────────────────────────────────────────
+# ── Save the stored video URL ─────────────────────────────────────────────────
 @router.patch("/notebooks/{notebook_id}/visual-podcast")
 async def save_visual_podcast_url(
     notebook_id: str,
@@ -696,17 +646,21 @@ async def save_visual_podcast_url(
         oid = ObjectId(notebook_id)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid notebook ID")
+    if not r2.url_belongs_to(body.url, user_id):
+        raise HTTPException(status_code=400, detail="URL is not inside your storage folder")
+    previous = await _notebooks.find_one({"_id": oid, "user_id": user_id}, {"visual_podcast_url": 1})
     update: dict = {"$set": {"visual_podcast_url": body.url, "updated_at": datetime.now(timezone.utc)}}
     if body.size is not None:
         update["$set"]["visual_podcast_size"] = max(body.size, 0)
     else:
         update["$unset"] = {"visual_podcast_size": ""}
     await _notebooks.update_one({"_id": oid, "user_id": user_id}, update)
+    await discard_replaced_file((previous or {}).get("visual_podcast_url", ""), body.url)
     await refresh_storage_used(user_id)
     return {"ok": True}
 
 
-# ── Delete Firebase URL route ──────────────────────────────────────────────────
+# ── Delete the video (database fields and the R2 file) ────────────────────────
 @router.delete("/notebooks/{notebook_id}/visual-podcast")
 async def delete_visual_podcast_url(
     notebook_id: str,
@@ -721,5 +675,6 @@ async def delete_visual_podcast_url(
         {"_id": oid, "user_id": user_id},
         {"$unset": {"visual_podcast_url": "", "visual_podcast_size": ""}, "$set": {"updated_at": datetime.now(timezone.utc)}},
     )
+    await r2.delete_prefix(f"{r2.user_prefix(user_id)}visual-podcast/{notebook_id}/")
     await refresh_storage_used(user_id)
     return {"ok": True}
