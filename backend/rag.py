@@ -55,6 +55,12 @@ EMBEDDING_MODEL = "multilingual-e5-large"   # 1024-dim, Pinecone-native
 EMBED_DIM = 1024
 EMBED_BATCH_SIZE = 90   # stay safely under multilingual-e5-large's 96-input limit
 
+# Pinecone-hosted cross-encoder reranker (remote call, nothing runs locally).
+# Set RERANK_MODEL="" to disable reranking.
+RERANK_MODEL = os.environ.get("RERANK_MODEL", "bge-reranker-v2-m3")
+RERANK_CANDIDATE_MULT = 4    # fetch top_k * 4 candidates, rerank, keep top_k
+RERANK_MAX_CANDIDATES = 50   # API accepts up to 100 docs per call
+
 _mongo = AsyncIOMotorClient(os.environ.get("MONGODB_URI"))
 _db = _mongo["mindpad_ai"]
 pdf_docs_col  = _db["pdf_docs"]    # per-PDF metadata for each user
@@ -199,6 +205,23 @@ def _embed_sync(texts: List[str], input_type: str) -> List[List[float]]:
 
 async def embed_texts(texts: List[str], input_type: str = "passage") -> List[List[float]]:
     return await asyncio.to_thread(_embed_sync, texts, input_type)
+
+
+def _rerank_sync(query: str, docs: List[str], top_n: int) -> List[tuple]:
+    """Returns [(original_index, relevance_score)] in ranked order."""
+    result = _pc.inference.rerank(
+        model=RERANK_MODEL,
+        query=query,
+        documents=[{"id": str(i), "text": t} for i, t in enumerate(docs)],
+        top_n=top_n,
+        return_documents=False,
+        parameters={"truncate": "END"},
+    )
+    return [(int(item["index"]), float(item["score"])) for item in result.data]
+
+
+async def rerank_texts(query: str, docs: List[str], top_n: int) -> List[tuple]:
+    return await asyncio.to_thread(_rerank_sync, query, docs, top_n)
 
 
 # ── Public: RAG context retrieval (called from chat.py) ──────────────────────
@@ -349,33 +372,52 @@ async def retrieve_rag_context(
         # Unified query across all selected PDFs — cosine similarity decides
         # relevance.  All PDFs in a notebook share the same user namespace so a
         # single $in filter is all that's needed; no per-doc round-trips.
+        fetch_k = top_k
+        if RERANK_MODEL:
+            fetch_k = min(top_k * RERANK_CANDIDATE_MULT, RERANK_MAX_CANDIDATES)
         results = await asyncio.to_thread(
             index.query,
             vector=q_vec[0],
-            top_k=top_k,
+            top_k=fetch_k,
             namespace=ns,
             include_metadata=True,
             filter={"doc_id": {"$in": doc_ids}},
         )
         all_matches = results.matches or []
-        print(f"[RAG] Pinecone returned {len(all_matches)} chunk(s) for top_k={top_k} across {len(doc_ids)} doc(s)")
+        print(f"[RAG] Pinecone returned {len(all_matches)} chunk(s) (fetch_k={fetch_k}, top_k={top_k}) across {len(doc_ids)} doc(s)")
 
         if not all_matches:
             return "", []
 
+        # ── Rerank candidates with a cross-encoder; fall back to vector order on any failure
+        rerank_scores: List[Optional[float]] = [None] * len(all_matches)
+        if RERANK_MODEL and len(all_matches) > 1:
+            try:
+                texts = [(m.metadata or {}).get("text", "") or " " for m in all_matches]
+                ranked = await rerank_texts(query, texts, min(top_k, len(all_matches)))
+                rerank_scores = [s for _, s in ranked]
+                all_matches = [all_matches[i] for i, _ in ranked]
+                print(f"[RAG] Reranked with {RERANK_MODEL}: kept {len(all_matches)} of {len(texts)} candidates")
+            except Exception as exc:
+                print(f"[RAG] Rerank failed ({exc}) — using vector order")
+                rerank_scores = [None] * len(all_matches)
+        all_matches = all_matches[:top_k]
+
         parts: List[str] = []
         sources: List[dict] = []
-        for match in all_matches:
+        for pos, match in enumerate(all_matches):
             meta = match.metadata or {}
             source = meta.get("pdf_name", "document")
             chunk_text = meta.get("text", "")
+            vec_score = round(float(match.score), 3) if match.score else 0.0
             parts.append(f"[Source: {source}]\n{chunk_text}")
             sources.append({
-                "pdf_name":    source,
-                "chunk_index": meta.get("chunk_index", 0),
-                "doc_id":      meta.get("doc_id", ""),
-                "text":        chunk_text,
-                "score":       round(float(match.score), 3) if match.score else 0.0,
+                "pdf_name":     source,
+                "chunk_index":  meta.get("chunk_index", 0),
+                "doc_id":       meta.get("doc_id", ""),
+                "text":         chunk_text,
+                "score":        round(rerank_scores[pos], 3) if rerank_scores[pos] is not None else vec_score,
+                "vector_score": vec_score,
             })
 
         return "\n\n---\n\n".join(parts), sources
