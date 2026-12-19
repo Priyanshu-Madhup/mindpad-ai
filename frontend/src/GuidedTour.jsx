@@ -83,8 +83,8 @@ const TOUR_STEPS = [
     icon: Globe,
     title: 'Web Search',
     description:
-      'Enable Web Search to ground answers in real-time Google results. Toggle it in the chat bar to pull live snippets alongside your PDFs.',
-    target: '[data-tour="web-search"]',
+      'Switch on Web Search in Preferences to ground answers in real-time Google results. While it is on, a pill appears in the chat bar — hover it and press X to turn it off.',
+    target: '[data-tour="chat-input"]',
     position: 'top',
     arrowDir: 'down',
     spotlightPad: 14,
@@ -94,8 +94,8 @@ const TOUR_STEPS = [
     icon: Microscope,
     title: 'Deep Research',
     description:
-      'Deep Research scrapes up to 5 live web pages, vectorises their content, and merges it with your PDFs before answering. Perfect for comprehensive literature reviews.',
-    target: '[data-tour="deep-research"]',
+      'Switch on Deep Research in Preferences and it scrapes up to 5 live web pages, vectorises them, and merges them with your PDFs before answering. A pill in the chat bar shows when it is active.',
+    target: '[data-tour="chat-input"]',
     position: 'top',
     arrowDir: 'down',
     spotlightPad: 14,

@@ -250,6 +250,16 @@
   to { --studio-pill-angle: 360deg; }
 }
 
+/* Filled variant used by the active-mode pills in the chat bar */
+.studio-pill.studio-pill-solid { padding: 0.25rem 0.75rem; border-color: rgb(30 41 59); }
+.dark .studio-pill.studio-pill-solid { border-color: rgb(226 232 240); }
+.studio-pill.studio-pill-solid::before {
+  background: conic-gradient(from var(--studio-pill-angle), transparent 0 65%, #e2e8f0 100%);
+}
+.dark .studio-pill.studio-pill-solid::before {
+  background: conic-gradient(from var(--studio-pill-angle), transparent 0 65%, var(--color-primary) 100%);
+}
+
 /* Same moving perimeter line on the AI Studio tool cards */
 .studio-card::before {
   content: '';
