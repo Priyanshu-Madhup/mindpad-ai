@@ -299,7 +299,7 @@ def _send_welcome_email_sync(to_email: str, user_id: str = ""):
 # ── System Prompt ──────────────────────────────────────────────────────────────
 SYSTEM_PROMPT = """You are Midy AI, a scholarly research assistant inside Mindpad AI. Help users research, summarize, and learn.
 Tone: precise and thoughtful. Be concise when possible, thorough when needed.
-FORMAT: Respond in clean HTML only — no Markdown. Use <h2>, <h3>, <p>, <strong>, <em>, <ul>, <ol>, <li>, <table>, <thead>, <tbody>, <tr>, <th>, <td>, <code>, <pre>, <blockquote>, <hr>. No <html>/<head>/<body> tags, no inline styles or classes."""
+FORMAT: Respond in clean HTML only — no Markdown. Use <h2>, <h3>, <p>, <strong>, <em>, <ul>, <ol>, <li>, <table>, <thead>, <tbody>, <tr>, <th>, <td>, <code>, <pre>, <blockquote>, <hr>. No <html>/<head>/<body> tags, no inline styles or classes. Write any math in LaTeX — inline as $...$ and display equations as $$...$$ — and never put math inside <pre> or <code>."""
 
 # ── Image generation (used by Insight Canvas only) ────────────────────────────
 async def generate_image(prompt: str) -> str:
@@ -406,6 +406,8 @@ class ChatRequest(BaseModel):
     deep_research: bool = False
     # User-defined answer style instruction (max 500 chars, set in Preferences)
     response_style: str = ""
+    # Accuracy slider 0-100: <33.33 low, 33.33-66.66 mid, >=66.67 high (adds reranking)
+    accuracy: Optional[float] = None
 
 class NotebookCreate(BaseModel):
     name: str = "Untitled Notebook"
@@ -1215,6 +1217,7 @@ async def chat(request: ChatRequest, authorization: Optional[str] = Header(None)
                 user_id=user_id,
                 doc_ids=request.selected_pdf_ids,
                 top_k=rag_top_k,
+                accuracy=request.accuracy,
             )
             if rag_context:
                 print(f"[RAG] Injecting {len(rag_context)} chars of context, {len(rag_sources)} sources for user {user_id[:8]}…")
@@ -1250,6 +1253,7 @@ async def chat(request: ChatRequest, authorization: Optional[str] = Header(None)
                     doc_ids=[dr_doc_id],
                     top_k=3,
                     namespace=dr_namespace,
+                    accuracy=request.accuracy,
                 )
                 for src in dr_sources_raw:
                     src["scraped_urls"] = dr_urls
@@ -1262,6 +1266,7 @@ async def chat(request: ChatRequest, authorization: Optional[str] = Header(None)
                         user_id=user_id,
                         doc_ids=request.selected_pdf_ids,
                         top_k=2,
+                        accuracy=request.accuracy,
                     )
 
                 # Merge both results into a single context block
@@ -1290,6 +1295,7 @@ async def chat(request: ChatRequest, authorization: Optional[str] = Header(None)
                         user_id=user_id,
                         doc_ids=request.selected_pdf_ids,
                         top_k=rag_top_k,
+                        accuracy=request.accuracy,
                     )
 
 
@@ -1348,7 +1354,8 @@ async def chat(request: ChatRequest, authorization: Optional[str] = Header(None)
                 "You are Midy AI, a scholarly research assistant inside Mindpad AI operating in RESEARCH MODE.\n"
                 "FORMAT: Respond in clean HTML only — no Markdown. "
                 "Use <h2>, <h3>, <p>, <strong>, <em>, <ul>, <ol>, <li>, <blockquote>, <hr>. "
-                "No <html>/<head>/<body> tags, no inline styles or classes.\n\n"
+                "No <html>/<head>/<body> tags, no inline styles or classes."
+                " Write any math in LaTeX — inline as $...$ and display equations as $$...$$ — and never put math inside <pre> or <code>.\n\n"
                 "RESEARCH MODE — MANDATORY RULES (NON-NEGOTIABLE):\n"
                 "  • LENGTH: Write AT LEAST 400 words. Do NOT produce short summaries or bullet-only answers.\n"
                 "  • DEPTH: For every key point, write 2–4 full sentences of analysis and explanation — not just a label.\n"

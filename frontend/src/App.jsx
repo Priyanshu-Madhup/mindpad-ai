@@ -31,7 +31,6 @@ import {
   PanelLeft,
   PanelRight,
   Wand2,
-  Image as ImageIcon,
   HelpCircle as QuizIcon,
   Copy,
   Volume2,
@@ -43,6 +42,7 @@ import {
   Microscope,
   MicOff,
   Globe,
+  Image as ImageIcon,
   Languages,
   Upload,
   Link,
@@ -86,6 +86,8 @@ import MediaLoader from './MediaLoader.jsx';
 import mindpadLogo from './mindpad_ai_logo.png';
 import mindpadLogoDark from './mindpad_ai_logo_dark.png';
 import { uploadToStorage } from './r2.js';
+import AccuracyControl from './AccuracyControl';
+import { renderMath } from './renderMath';
 
 const LANGUAGES = [
   { code: 'en', label: 'English', native: 'English' },
@@ -277,7 +279,6 @@ export default function App() {
   const [rightDrawerOpen, setRightDrawerOpen] = useState(false); // mobile right drawer
   const [isMd, setIsMd] = useState(() => window.innerWidth >= 768);  // ≥md breakpoint
   const [isLg, setIsLg] = useState(() => window.innerWidth >= 1024); // ≥lg breakpoint
-  const [mobileToolsOpen, setMobileToolsOpen] = useState(false); // mobile input-bar tools popover
   const [showSettings, setShowSettings] = useState(false);
   // colorMode: 'light' | 'dark' (navy) | 'black' (OLED true black)
   const [colorMode, setColorMode] = useState(() => {
@@ -291,6 +292,8 @@ export default function App() {
   const [isMultimediaRetrieval, setIsMultimediaRetrieval] = useState(() => localStorage.getItem('mindpad_multimedia_retrieval') === 'true');
   const [isDeepResearching, setIsDeepResearching] = useState(false); // true while scraping pipeline runs
   const [isWebSearch, setIsWebSearch] = useState(false);
+  const [accuracy, setAccuracy] = useState(() => { const v = parseFloat(localStorage.getItem('mindpad_accuracy')); return Number.isFinite(v) ? v : 50; });
+  useEffect(() => { localStorage.setItem('mindpad_accuracy', String(accuracy)); }, [accuracy]);
   const [selectedLang, setSelectedLang] = useState(LANGUAGES[0]);
   const [responseStyle, setResponseStyle] = useState(() => localStorage.getItem('mindpad_response_style') || '');
   const [showLangMenu, setShowLangMenu] = useState(false);
@@ -882,6 +885,22 @@ export default function App() {
 
   const chatEndRef = React.useRef(null);
   const chatScrollRef = React.useRef(null);
+  // Auto-follow the streaming answer only while the reader is at the bottom.
+  // Scrolling up (wheel / touch / scrollbar drag) releases it; returning to the bottom re-engages it.
+  const stickToBottomRef = React.useRef(true);
+  const userScrollingRef = React.useRef(false);
+  const userScrollTimerRef = React.useRef(null);
+  const markUserScroll = () => {
+    userScrollingRef.current = true;
+    clearTimeout(userScrollTimerRef.current);
+    userScrollTimerRef.current = setTimeout(() => { userScrollingRef.current = false; }, 250);
+  };
+  const handleChatScroll = (e) => {
+    const el = e.currentTarget;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (nearBottom) stickToBottomRef.current = true;
+    else if (userScrollingRef.current) stickToBottomRef.current = false;
+  };
   const fileInputRef = React.useRef(null);
 
   const [attachedImage, setAttachedImage] = useState(null); // { dataUrl, base64, mimeType, name }
@@ -1072,7 +1091,7 @@ export default function App() {
       if (url) {
         res = await fetch(`${BACKEND_URL}/upload-url`, {
           method: 'POST',
-          headers: { Authorization: `Bearer ${token}`, 'X-Notebook-Id': notebookId, 'Content-Type': 'application/json' },
+          headers: { Authorization: `Bearer ${token}`, 'X-Notebook-Id': notebookId, 'X-Accuracy': String(accuracy), 'Content-Type': 'application/json' },
           body: JSON.stringify({ url }),
         });
       } else {
@@ -1083,6 +1102,7 @@ export default function App() {
           headers: {
             Authorization: `Bearer ${token}`,
             'X-Notebook-Id': notebookId,
+            'X-Accuracy': String(accuracy),
             ...(!isAudio && isMultimediaRetrieval ? { 'X-Multimedia-Retrieval': 'true' } : {}),
           },
           body: form,
@@ -1309,11 +1329,14 @@ export default function App() {
       if (chatScrollRef.current) chatScrollRef.current.scrollTop = 0;
     } else if (isStreaming) {
       const el = chatScrollRef.current;
-      if (el) el.scrollTop = el.scrollHeight;
-    } else {
+      if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+    } else if (stickToBottomRef.current) {
       chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
   }, [chatHistory, isStreaming]);
+
+  // A new reply starts: follow it from the top of the stream
+  useEffect(() => { if (isStreaming) stickToBottomRef.current = true; }, [isStreaming]);
 
   // ── Standalone plan fetch ─────────────────────────────────────────────────────────────
   // Hits /plans/my-plan directly so the navbar badge is always accurate,
@@ -1402,6 +1425,7 @@ export default function App() {
       ...(attachedImage ? { imageUrl: attachedImage.dataUrl } : {}),
     };
     const newHistory = [...chatHistory, userMsg];
+    stickToBottomRef.current = true; // sending a message re-engages auto-follow
     setChatHistory(newHistory);
     setMessage('');
     const currentImage = attachedImage;
@@ -1426,6 +1450,7 @@ export default function App() {
           deep_research: isDeepResearch,
           response_language: selectedLang.label,
           response_style: responseStyle,
+          accuracy,
           // RAG: send the doc_ids the user has checked
           selected_pdf_ids: (notebookPdfs[activeNotebookId] || [])
             .filter(p => p.selected)
@@ -1602,9 +1627,9 @@ export default function App() {
     if (!content) return '';
     const trimmed = content.trimStart();
     // If it starts with an HTML tag, treat as HTML directly
-    if (trimmed.startsWith('<')) return content;
+    if (trimmed.startsWith('<')) return renderMath(content);
     // Otherwise convert markdown → HTML
-    return markdownToHtml(content);
+    return renderMath(markdownToHtml(content));
   };
 
   const copyMessage = useCallback(async (content, idx) => {
@@ -3587,81 +3612,6 @@ export default function App() {
                               ))}
                             </div>
                           </div>
-                          <div className="flex items-center justify-between mt-3 pt-3 border-t border-slate-100 dark:border-slate-700">
-                            <div className="flex items-center gap-2">
-                              <Microscope className="w-4 h-4 text-primary/70" />
-                              <div className="flex items-center gap-1">
-                                <span className="text-sm font-medium text-slate-700 dark:text-slate-300">Research Mode</span>
-                                <div className="relative group">
-                                  <span className="flex items-center justify-center w-3.5 h-3.5 rounded-full border border-slate-300 dark:border-slate-500 text-slate-400 dark:text-slate-500 text-[9px] font-bold cursor-default leading-none select-none">i</span>
-                                  <div className="pointer-events-none absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 w-44 rounded-lg bg-slate-800 dark:bg-slate-900 text-white text-[10px] leading-snug px-2.5 py-1.5 opacity-0 group-hover:opacity-100 transition-opacity duration-150 z-50 shadow-lg">
-                                    {MODEL_NAME} · top-5 chunks · detailed answers
-                                  </div>
-                                </div>
-                              </div>
-                            </div>
-                            <button
-                              onClick={() => setIsResearchMode(prev => !prev)}
-                              className={`relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none shrink-0 ${isResearchMode ? 'bg-primary' : 'bg-slate-200 dark:bg-slate-600'
-                                }`}
-                            >
-                              <span className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full shadow transition-transform duration-300 ${isResearchMode ? 'translate-x-5' : 'translate-x-0'
-                                }`} />
-                            </button>
-                          </div>
-
-                          {/* ── Deep Research toggle ─────────────────── */}
-                          <div className="flex items-center justify-between mt-3 pt-3 border-t border-slate-100 dark:border-slate-700">
-                            <div className="flex items-center gap-2">
-                              <Globe className="w-4 h-4 text-primary/70" />
-                              <div className="flex items-center gap-1">
-                                <span className="text-sm font-medium text-slate-700 dark:text-slate-300">Deep Research</span>
-                                <div className="relative group">
-                                  <span className="flex items-center justify-center w-3.5 h-3.5 rounded-full border border-slate-300 dark:border-slate-500 text-slate-400 dark:text-slate-500 text-[9px] font-bold cursor-default leading-none select-none">i</span>
-                                  <div className="pointer-events-none absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 w-44 rounded-lg bg-slate-800 dark:bg-slate-900 text-white text-[10px] leading-snug px-2.5 py-1.5 opacity-0 group-hover:opacity-100 transition-opacity duration-150 z-50 shadow-lg">
-                                    Scrapes &amp; vectorises web — answers from RAG
-                                  </div>
-                                </div>
-                              </div>
-                            </div>
-                            <button
-                              onClick={() => setIsDeepResearch(prev => !prev)}
-                              className={`relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none shrink-0 ${isDeepResearch ? 'bg-primary' : 'bg-slate-200 dark:bg-slate-600'
-                                }`}
-                            >
-                              <span className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full shadow transition-transform duration-300 ${isDeepResearch ? 'translate-x-5' : 'translate-x-0'
-                                }`} />
-                            </button>
-                          </div>
-
-                          {/* ── Multimedia Retrieval toggle ─────────────────── */}
-                          <div className="flex items-center justify-between mt-3 pt-3 border-t border-slate-100 dark:border-slate-700">
-                            <div className="flex items-center gap-2">
-                              <ImageIcon className="w-4 h-4 text-primary/70" />
-                              <div className="flex items-center gap-1">
-                                <span className="text-sm font-medium text-slate-700 dark:text-slate-300">Multimedia Retrieval</span>
-                                <div className="relative group">
-                                  <span className="flex items-center justify-center w-3.5 h-3.5 rounded-full border border-slate-300 dark:border-slate-500 text-slate-400 dark:text-slate-500 text-[9px] font-bold cursor-default leading-none select-none">i</span>
-                                  <div className="pointer-events-none absolute left-1/2 -translate-x-1/2 bottom-full mb-1.5 w-48 rounded-lg bg-slate-800 dark:bg-slate-900 text-white text-[10px] leading-snug px-2.5 py-1.5 opacity-0 group-hover:opacity-100 transition-opacity duration-150 z-50 shadow-lg">
-                                    Extracts &amp; indexes PDF images via {MODEL_NAME}
-                                  </div>
-                                </div>
-                              </div>
-                            </div>
-                            <button
-                              onClick={() => {
-                                const next = !isMultimediaRetrieval;
-                                setIsMultimediaRetrieval(next);
-                                localStorage.setItem('mindpad_multimedia_retrieval', String(next));
-                              }}
-                              className={`relative w-11 h-6 rounded-full transition-colors duration-300 focus:outline-none shrink-0 ${isMultimediaRetrieval ? 'bg-primary' : 'bg-slate-200 dark:bg-slate-600'
-                                }`}
-                            >
-                              <span className={`absolute top-1 left-1 w-4 h-4 bg-white rounded-full shadow transition-transform duration-300 ${isMultimediaRetrieval ? 'translate-x-5' : 'translate-x-0'
-                                }`} />
-                            </button>
-                          </div>
-
                           {/* ── Notion Integration ─────────────────────────── */}
                           <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-700">
                             {/* Workspace name above — only when connected */}
@@ -3747,6 +3697,12 @@ export default function App() {
           <div
             ref={chatScrollRef}
             data-ms-fade
+            onScroll={handleChatScroll}
+            onWheel={(e) => { if (e.deltaY < 0) stickToBottomRef.current = false; markUserScroll(); }}
+            onTouchStart={markUserScroll}
+            onTouchMove={markUserScroll}
+            onPointerDown={(e) => { if (e.target === e.currentTarget) markUserScroll(); }}
+            onKeyDown={(e) => { if (['ArrowUp', 'PageUp', 'Home'].includes(e.key)) stickToBottomRef.current = false; }}
             className={`flex-1 px-4 md:pl-2 md:pr-8 py-6 md:py-10 pb-4 ${(!historyLoading && chatHistory.length === 0 && !uploadingPdf) ? 'overflow-hidden' : 'overflow-y-auto'}`}>
             <div className="w-full max-w-full space-y-8 overflow-x-hidden">
               {/* Welcome / Analysing state — empty chat + no history loading */}
@@ -4349,94 +4305,38 @@ export default function App() {
                       </AnimatePresence>
                     </div>
 
-                    {/* Desktop: Web Search + Deep Research pills always visible */}
-                    <div className="hidden md:flex items-center gap-2">
-                      {/* Web Search toggle pill */}
-                      <button
-                        data-tour="web-search"
-                        type="button"
-                        onClick={() => setIsWebSearch(prev => !prev)}
-                        title={isWebSearch ? 'Web Search ON — click to disable' : 'Enable Web Search'}
-                        className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold transition-all border ${isWebSearch
-                            ? 'bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 border-slate-800 dark:border-slate-200 shadow-sm'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-700'
-                          }`}
-                      >
-                        <Globe className="w-3 h-3" />
-                        Web Search
-                      </button>
-
-                      {/* Deep Research toggle pill */}
-                      <button
-                        data-tour="deep-research"
-                        type="button"
-                        onClick={() => setIsDeepResearch(prev => !prev)}
-                        title={isDeepResearch ? 'Deep Research ON — click to disable' : 'Enable Deep Research'}
-                        className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold transition-all border ${isDeepResearch
-                            ? 'bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 border-slate-800 dark:border-slate-200 shadow-sm'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-700'
-                          }`}
-                      >
-                        <Microscope className="w-3 h-3" />
-                        Deep Research
-                      </button>
-                    </div>
-
-                    {/* Mobile: + button that opens a popover with Web Search + Deep Research */}
-                    <div className="relative md:hidden">
-                      <button
-                        type="button"
-                        onClick={() => setMobileToolsOpen(prev => !prev)}
-                        className={`flex items-center justify-center w-7 h-7 rounded-full text-[11px] font-bold transition-all border ${(isWebSearch || isDeepResearch)
-                            ? 'bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 border-slate-800 dark:border-slate-200 shadow-sm'
-                            : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
-                          }`}
-                        title="More options"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                      </button>
-
-                      {mobileToolsOpen && (
-                        <>
-                          {/* Backdrop */}
-                          <div className="fixed inset-0 z-40" onClick={() => setMobileToolsOpen(false)} />
-                          {/* Popover */}
-                          <div className="absolute bottom-full mb-2 left-0 z-50 bg-white dark:bg-slate-900 rounded-2xl shadow-xl border border-slate-100 dark:border-slate-800 p-3 space-y-2 min-w-45">
-                            <p className="text-[9px] uppercase tracking-widest font-bold text-slate-400 px-1 mb-1">Search & Research</p>
-                            {/* Web Search option */}
-                            <button
-                              type="button"
-                              onClick={() => { setIsWebSearch(prev => !prev); setMobileToolsOpen(false); }}
-                              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all ${isWebSearch
-                                  ? 'bg-primary text-white'
-                                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                                }`}
-                            >
-                              <Globe className="w-3.5 h-3.5 shrink-0" />
-                              Web Search
-                              {isWebSearch && <span className="ml-auto text-[9px] font-bold opacity-80">ON</span>}
-                            </button>
-                            {/* Deep Research option */}
-                            <button
-                              type="button"
-                              onClick={() => { setIsDeepResearch(prev => !prev); setMobileToolsOpen(false); }}
-                              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all ${isDeepResearch
-                                  ? 'bg-primary text-white'
-                                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-                                }`}
-                            >
-                              <Microscope className="w-3.5 h-3.5 shrink-0" />
-                              Deep Research
-                              {isDeepResearch && <span className="ml-auto text-[9px] font-bold opacity-80">ON</span>}
-                            </button>
-                          </div>
-                        </>
-                      )}
+                    {/* Active-mode pills — appear only when switched on in Preferences; X turns it off */}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {[
+                        { key: 'web-search', label: 'Web Search', Icon: Globe, on: isWebSearch, off: () => setIsWebSearch(false) },
+                        { key: 'deep-research', label: 'Deep Research', Icon: Microscope, on: isDeepResearch, off: () => setIsDeepResearch(false) },
+                        { key: 'research-mode', label: 'Research Mode', Icon: Microscope, on: isResearchMode, off: () => setIsResearchMode(false) },
+                        { key: 'multimedia-retrieval', label: 'Multimedia Retrieval', Icon: ImageIcon, on: isMultimediaRetrieval, off: () => { setIsMultimediaRetrieval(false); localStorage.setItem('mindpad_multimedia_retrieval', 'false'); } },
+                      ].filter(t => t.on).map(({ key, label, Icon, off }) => (
+                        <div
+                          key={key}
+                          data-tour={key}
+                          className="studio-pill studio-pill-solid group/pill gap-1.5 text-[11px] font-semibold bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900 border-slate-800 dark:border-slate-200 shadow-sm"
+                        >
+                          <Icon className="w-3 h-3" />
+                          {label}
+                          <button
+                            type="button"
+                            onClick={off}
+                            title={`Turn off ${label}`}
+                            aria-label={`Turn off ${label}`}
+                            className="flex items-center justify-center w-0 overflow-hidden opacity-0 group-hover/pill:w-3.5 group-hover/pill:ml-0.5 group-hover/pill:opacity-100 transition-all duration-150 hover:text-red-400"
+                          >
+                            <X className="w-3 h-3 shrink-0" />
+                          </button>
+                        </div>
+                      ))}
                     </div>
                   </div>
 
-                  {/* Mic + Send */}
+                  {/* Accuracy + Mic + Send */}
                   <div className="flex items-center gap-2">
+                    <AccuracyControl value={accuracy} onChange={setAccuracy} />
                     <button
                       type="button"
                       onClick={toggleRecording}

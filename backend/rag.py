@@ -147,23 +147,23 @@ def get_index():
 
 
 # ── LLM: choose optimal chunk count ──────────────────────────────────────────
-async def decide_chunk_count(total_tokens: int, pdf_name: str) -> int:
+async def decide_chunk_count(total_tokens: int, pdf_name: str, max_chunk_tokens: int = 1000) -> int:
     """
     Ask the LLM to pick the ideal number of chunks that balances semantic
     coherence vs. retrieval precision.  Hard constraints are enforced
     after the LLM responds:
-      - max 1000 tokens / chunk
+      - max `max_chunk_tokens` tokens / chunk (1000 by default, 512 at low accuracy)
       - min 100 tokens  / chunk (to avoid meaningless micro-chunks)
     """
     # Hard-floor: need at least ⌈tokens/1000⌉ chunks to stay under 1000/chunk
-    min_n = max(1, -(-total_tokens // 1000))        # ceiling division
+    min_n = max(1, -(-total_tokens // max_chunk_tokens))        # ceiling division
     # Hard-ceiling: no more than ⌊tokens/100⌋ chunks (100-token min per chunk)
     max_n = max(1, total_tokens // 100)
 
     prompt = (
         f"You are a RAG chunking expert.\n"
         f"Document: \"{pdf_name}\" | Total tokens: {total_tokens}\n"
-        f"Constraints: each chunk must be between 100 and 1000 tokens.\n"
+        f"Constraints: each chunk must be between 100 and {max_chunk_tokens} tokens.\n"
         f"Valid range for chunk count: {min_n} to {min(max_n, 50)}.\n"
         f"Goal: choose the optimal chunk count for precise, retrievable semantic chunks. "
         f"Prefer more, smaller chunks over fewer large ones when the document permits.\n"
@@ -191,6 +191,27 @@ async def decide_chunk_count(total_tokens: int, pdf_name: str) -> int:
     clamped = max(min_n, min(n, max_n, 50))
     print(f"[RAG] LLM suggested {n} chunks → clamped to {clamped} (valid range {min_n}–{min(max_n, 50)})")
     return clamped
+
+
+# ── Accuracy slider (0-100) ───────────────────────────────────────────────────
+#   < 33.33  : low  — chunks capped at 512 tokens, no reranking
+#   33.33-66.66 : mid — dynamic chunking (≤1000 tokens), no reranking
+#   >= 66.67 : high — dynamic chunking + reranking
+ACCURACY_LOW_MAX = 100 / 3
+ACCURACY_HIGH_MIN = 200 / 3
+LOW_ACCURACY_CHUNK_TOKENS = 512
+
+
+def parse_accuracy(value) -> Optional[float]:
+    """Parse the accuracy slider value (0-100); None when absent or invalid."""
+    try:
+        return max(0.0, min(100.0, float(value)))
+    except (TypeError, ValueError):
+        return None
+
+
+def max_chunk_tokens_for(accuracy: Optional[float]) -> int:
+    return LOW_ACCURACY_CHUNK_TOKENS if accuracy is not None and accuracy < ACCURACY_LOW_MAX else 1000
 
 
 # ── Embed helper (sync, runs in thread pool) ───────────────────────────────────
@@ -346,6 +367,7 @@ async def retrieve_rag_context(
     doc_ids: List[str],
     top_k: int = 3,
     namespace: Optional[str] = None,
+    accuracy: Optional[float] = None,
 ) -> tuple:
     """
     Embed *query*, query Pinecone in the given namespace (defaults to the user's
@@ -358,6 +380,9 @@ async def retrieve_rag_context(
     When multiple doc_ids are provided each doc is queried individually
     (1 chunk per doc guaranteed), then all results are merged and the
     top `top_k` by score are kept — ensuring every selected PDF contributes.
+
+    *accuracy* (0-100, from the chat bar slider): reranking runs only at high
+    accuracy (>= 66.67). None (other features) keeps the default of reranking on.
 
     Returns ("", []) if nothing relevant is found or an error occurs.
     """
@@ -372,8 +397,9 @@ async def retrieve_rag_context(
         # Unified query across all selected PDFs — cosine similarity decides
         # relevance.  All PDFs in a notebook share the same user namespace so a
         # single $in filter is all that's needed; no per-doc round-trips.
+        use_rerank = bool(RERANK_MODEL) and (accuracy is None or accuracy >= ACCURACY_HIGH_MIN)
         fetch_k = top_k
-        if RERANK_MODEL:
+        if use_rerank:
             fetch_k = min(top_k * RERANK_CANDIDATE_MULT, RERANK_MAX_CANDIDATES)
         results = await asyncio.to_thread(
             index.query,
@@ -391,7 +417,7 @@ async def retrieve_rag_context(
 
         # ── Rerank candidates with a cross-encoder; fall back to vector order on any failure
         rerank_scores: List[Optional[float]] = [None] * len(all_matches)
-        if RERANK_MODEL and len(all_matches) > 1:
+        if use_rerank and len(all_matches) > 1:
             try:
                 texts = [(m.metadata or {}).get("text", "") or " " for m in all_matches]
                 ranked = await rerank_texts(query, texts, min(top_k, len(all_matches)))
@@ -434,6 +460,7 @@ async def upload_pdf(
     authorization: Optional[str] = Header(None),
     x_notebook_id: Optional[str] = Header(None, alias="X-Notebook-Id"),
     x_multimedia_retrieval: Optional[str] = Header(None, alias="X-Multimedia-Retrieval"),
+    x_accuracy: Optional[str] = Header(None, alias="X-Accuracy"),
 ):
     """
     Full RAG ingestion pipeline with deduplication:
@@ -470,6 +497,7 @@ async def upload_pdf(
     return await _ingest_document(
         user_id, notebook_id, filename, pdf_bytes, _extract_pdf_text, kind="pdf",
         multimedia_enabled=(x_multimedia_retrieval or "").lower() in ("true", "1", "yes"),
+        accuracy=parse_accuracy(x_accuracy),
     )
 
 
@@ -482,6 +510,7 @@ async def _ingest_document(
     kind: str = "pdf",
     multimedia_enabled: bool = False,
     source_url: str = "",
+    accuracy: Optional[float] = None,
 ):
     """
     Shared ingestion pipeline for every source type (pdf | audio | website).
@@ -614,8 +643,9 @@ async def _ingest_document(
     print(f"[RAG] '{filename}' → {total_tokens} tokens")
 
     # ── 3. the LLM decides chunk count ────────────────────────────────────────────
-    num_chunks_target = await decide_chunk_count(total_tokens, filename)
-    tokens_per_chunk = min(1000, max(200, total_tokens // max(1, num_chunks_target)))
+    chunk_cap = max_chunk_tokens_for(accuracy)
+    num_chunks_target = await decide_chunk_count(total_tokens, filename, chunk_cap)
+    tokens_per_chunk = min(chunk_cap, max(200, total_tokens // max(1, num_chunks_target)))
 
     # ── 4. Split text ──────────────────────────────────────────────────────────
     chunks = split_into_token_chunks(full_text, tokens_per_chunk)
@@ -848,6 +878,7 @@ async def upload_url(
     body: _UrlBody,
     authorization: Optional[str] = Header(None),
     x_notebook_id: Optional[str] = Header(None, alias="X-Notebook-Id"),
+    x_accuracy: Optional[str] = Header(None, alias="X-Accuracy"),
 ):
     """Add a website as a source: fetch the page, extract its text, index it."""
     from chat import get_current_user
@@ -888,6 +919,7 @@ async def upload_url(
 
     return await _ingest_document(
         user_id, x_notebook_id, title, raw, _text, kind="website", source_url=final_url,
+        accuracy=parse_accuracy(x_accuracy),
     )
 
 
@@ -896,6 +928,7 @@ async def upload_audio(
     file: UploadFile = File(...),
     authorization: Optional[str] = Header(None),
     x_notebook_id: Optional[str] = Header(None, alias="X-Notebook-Id"),
+    x_accuracy: Optional[str] = Header(None, alias="X-Accuracy"),
 ):
     """Add an audio file (mp3 …) as a source: transcribe it, then index the transcript."""
     from chat import get_current_user
@@ -916,7 +949,8 @@ async def upload_audio(
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Transcription failed: {exc}")
 
-    return await _ingest_document(user_id, x_notebook_id, filename, audio, _transcribe, kind="audio")
+    return await _ingest_document(user_id, x_notebook_id, filename, audio, _transcribe, kind="audio",
+                                  accuracy=parse_accuracy(x_accuracy))
 
 
 # ── Multimedia: extract images from PDF and index descriptions ──────────────────
