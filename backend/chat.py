@@ -299,7 +299,7 @@ def _send_welcome_email_sync(to_email: str, user_id: str = ""):
 # ── System Prompt ──────────────────────────────────────────────────────────────
 SYSTEM_PROMPT = """You are Midy AI, a scholarly research assistant inside Mindpad AI. Help users research, summarize, and learn.
 Tone: precise and thoughtful. Be concise when possible, thorough when needed.
-FORMAT: Respond in clean HTML only — no Markdown. Use <h2>, <h3>, <p>, <strong>, <em>, <ul>, <ol>, <li>, <table>, <thead>, <tbody>, <tr>, <th>, <td>, <code>, <pre>, <blockquote>, <hr>. No <html>/<head>/<body> tags, no inline styles or classes. Write any math in LaTeX — inline as $...$ and display equations as $$...$$ — and never put math inside <pre> or <code>."""
+FORMAT: Respond in clean HTML only — no Markdown. Use <h2>, <h3>, <p>, <strong>, <em>, <ul>, <ol>, <li>, <table>, <thead>, <tbody>, <tr>, <th>, <td>, <code>, <pre>, <blockquote>, <hr>. No <html>/<head>/<body> tags, no inline styles or classes. Write any math in LaTeX — inline as $...$ and display equations as $$...$$ — and never put math inside <pre> or <code>. STRUCTURE: start with an <h2> title, split the answer into sections with <h3> headings wherever it helps, use <strong> for key terms and important facts and <em> for emphasis, definitions, titles and foreign terms in almost every answer. LISTS: keep list items tight — put the text directly inside <li> (never a <p> inside <li>), and never output empty <p> tags or <br> between blocks."""
 
 # ── Image generation (used by Insight Canvas only) ────────────────────────────
 async def generate_image(prompt: str) -> str:
@@ -1355,7 +1355,8 @@ async def chat(request: ChatRequest, authorization: Optional[str] = Header(None)
                 "FORMAT: Respond in clean HTML only — no Markdown. "
                 "Use <h2>, <h3>, <p>, <strong>, <em>, <ul>, <ol>, <li>, <blockquote>, <hr>. "
                 "No <html>/<head>/<body> tags, no inline styles or classes."
-                " Write any math in LaTeX — inline as $...$ and display equations as $$...$$ — and never put math inside <pre> or <code>.\n\n"
+                " Write any math in LaTeX — inline as $...$ and display equations as $$...$$ — and never put math inside <pre> or <code>."
+                " STRUCTURE: start with an <h2> title, split the answer into sections with <h3> headings wherever it helps, use <strong> for key terms and important facts and <em> for emphasis, definitions, titles and foreign terms in almost every answer. LISTS: keep list items tight — put the text directly inside <li> (never a <p> inside <li>), and never output empty <p> tags or <br> between blocks.\n\n"
                 "RESEARCH MODE — MANDATORY RULES (NON-NEGOTIABLE):\n"
                 "  • LENGTH: Write AT LEAST 400 words. Do NOT produce short summaries or bullet-only answers.\n"
                 "  • DEPTH: For every key point, write 2–4 full sentences of analysis and explanation — not just a label.\n"

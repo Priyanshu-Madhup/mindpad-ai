@@ -103,6 +103,10 @@
 .chat-html ul { list-style-type: disc; }
 .chat-html ol { list-style-type: decimal; }
 .chat-html li { margin: 0.2rem 0; }
+/* Tight lists: no paragraph spacing inside items, no stray blank paragraphs / breaks between blocks */
+.chat-html li > p { margin: 0; }
+.chat-html li > ul, .chat-html li > ol { margin-top: 0.2rem; margin-bottom: 0.2rem; }
+.chat-html ul > br, .chat-html ol > br, .chat-html p:empty { display: none; }
 
 .chat-html table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: 0.75rem 0; font-size: 0.8rem; }
 .chat-html th { background: var(--color-primary, #0D1B2A); color: #fff; font-weight: 700; padding: 0.5rem 0.75rem; text-align: left; font-family: var(--font-display); font-size: 0.75rem; letter-spacing: 0.03em; }
