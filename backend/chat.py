@@ -773,6 +773,46 @@ async def broadcast_email(
 
 # ─── Notebooks CRUD ────────────────────────────────────────────────────────────
 
+_ADMIN_EMAIL = "priyanshumadhup@gmail.com"
+_ADMIN_USER_ID = "user_3BS0ZN5IlirMSNEj11PQ1iiBcpi"  # dev-instance Clerk id; production id is matched by email
+
+
+async def _ensure_admin_pro(user_id: str, jwt_email: str) -> None:
+    """
+    The admin account always has a non-expiring Pro plan.
+
+    Identity is checked server-side only (user id, the JWT email claim, or the
+    primary email fetched from Clerk with the secret key) — never from the
+    client-supplied X-User-Email header. The result is stored on users_meta so
+    non-admin users cost one lookup the first time and none afterwards.
+    """
+    try:
+        meta = await users_meta_col.find_one(
+            {"user_id": user_id}, {"is_admin": 1, "admin_checked": 1}
+        ) or {}
+        if meta.get("is_admin") or meta.get("admin_checked"):
+            return
+        is_admin = user_id == _ADMIN_USER_ID or (jwt_email or "").lower() == _ADMIN_EMAIL
+        if not is_admin:
+            fetched = (await get_clerk_user_email(user_id) or "").lower()
+            if not fetched:
+                return  # Clerk lookup failed — don't cache a negative result, retry next time
+            is_admin = fetched == _ADMIN_EMAIL
+        update = {"user_id": user_id, "admin_checked": True}
+        if is_admin:
+            update.update({
+                "is_admin": True,
+                "plan": "pro",
+                "plan_expires_at": None,
+                "storage_limit_mb": 500,
+            })
+        await users_meta_col.update_one({"user_id": user_id}, {"$set": update}, upsert=True)
+        if is_admin:
+            print(f"[Admin] Pro plan granted to {user_id[:12]}…")
+    except Exception as exc:
+        print(f"[Admin] pro grant check failed (non-fatal): {exc}")
+
+
 @app.get("/notebooks")
 async def list_notebooks(
     authorization: Optional[str] = Header(None),
@@ -782,6 +822,7 @@ async def list_notebooks(
     user_id, jwt_email = await get_current_user(authorization)
     # Prefer the frontend-supplied header (always available) over the JWT claim (often absent)
     user_email = x_user_email or jwt_email or ""
+    await _ensure_admin_pro(user_id, jwt_email)
     cursor = notebooks_col.find(
         {"user_id": user_id},
         {"_id": 1, "name": 1, "updated_at": 1, "messages": 1, "insight_canvas_url": 1, "mind_map_data": 1, "video_suggestions_data": 1, "flashcards_data": 1, "visual_podcast_url": 1, "audio_podcast_url": 1, "quiz_data": 1}
