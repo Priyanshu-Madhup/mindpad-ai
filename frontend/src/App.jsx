@@ -18,6 +18,7 @@ import {
   User,
   Network,
   Podcast,
+  Music,
   Video,
   Film,
   Layers,
@@ -2427,7 +2428,7 @@ export default function App() {
                   }}
                   className="flex items-center gap-2 px-5 py-2.5 rounded-full border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-slate-400 dark:hover:border-slate-500 text-xs font-bold transition-all"
                 >
-                  <Podcast className="w-3.5 h-3.5" />
+                  <Music className="w-3.5 h-3.5" />
                   MP3
                 </button>
                 {/* Notion — import page as source */}
@@ -3296,9 +3297,9 @@ export default function App() {
               exit={{ x: -256, opacity: 0 }}
               transition={{ type: 'tween', duration: 0.55, ease: [0.22, 1, 0.36, 1] }}
               data-ms-wrap="left"
-              className="fixed md:absolute inset-y-0 left-0 z-50 md:z-50 shrink-0 flex flex-col w-64 bg-slate-50 dark:bg-slate-900 border-r border-slate-100 dark:border-slate-800 overflow-hidden">
+              className="fixed md:absolute inset-y-0 left-0 md:inset-y-3 md:left-3 z-50 md:z-50 shrink-0 flex flex-col w-64 bg-slate-50 dark:bg-slate-900 border-r md:border border-slate-100 md:border-slate-200 dark:border-slate-800 dark:md:border-slate-700/60 md:rounded-2xl md:shadow-[0_4px_20px_rgba(15,23,42,0.10)] dark:md:shadow-[0_4px_20px_rgba(0,0,0,0.45)] overflow-hidden">
               <div
-                className="w-64 shrink-0 flex flex-col h-full py-6 px-4">
+                className="w-64 shrink-0 flex flex-col h-full pt-6 pb-2 px-4">
                 <div className="flex items-center gap-2 mb-8">
                   <button
                     data-tour="new-notebook"
@@ -3688,7 +3689,7 @@ export default function App() {
 
         {/* Center Column: AI Chat Interface */}
         <motion.section
-          animate={{ marginLeft: (isMd && leftOpen && !showPricing && !selectedPlan) ? 256 : 0, marginRight: (isLg && rightOpen && !showPricing && !selectedPlan) ? 320 : 0 }}
+          animate={{ marginLeft: (isMd && leftOpen && !showPricing && !selectedPlan) ? 280 : 0, marginRight: (isLg && rightOpen && !showPricing && !selectedPlan) ? 344 : 0 }}
           transition={{
             marginLeft: { type: 'tween', duration: 0.55, ease: [0.22, 1, 0.36, 1] },
             marginRight: { type: 'tween', duration: 0.55, ease: [0.22, 1, 0.36, 1] },
@@ -3826,7 +3827,7 @@ export default function App() {
                       <div className="flex items-center gap-2 shrink-0">
                         {[
                           { label: 'PDF', icon: <FileText className="w-3.5 h-3.5" /> },
-                          { label: 'MP3', icon: <Podcast className="w-3.5 h-3.5" /> },
+                          { label: 'MP3', icon: <Music className="w-3.5 h-3.5" /> },
                           { label: 'Website', icon: <Globe className="w-3.5 h-3.5" /> },
                           { label: 'Notion', icon: <svg viewBox="0 0 24 24" className="w-3.5 h-3.5" fill="currentColor" aria-hidden="true"><path d="M4.459 4.208c.746.606 1.026.56 2.428.466l13.215-.793c.28 0 .047-.28-.046-.326L17.86 1.968c-.42-.326-.981-.7-2.055-.607L3.01 2.295c-.466.046-.56.28-.374.466zm.793 3.08v13.904c0 .747.373 1.027 1.214.98l14.523-.84c.841-.046.935-.56.935-1.167V6.354c0-.606-.233-.933-.748-.887l-15.177.887c-.56.047-.747.327-.747.934zm14.337.745c.093.42 0 .84-.42.888l-.7.14v10.264c-.608.327-1.168.514-1.635.514-.748 0-.935-.234-1.495-.933l-4.577-7.186v6.952L12.21 19s0 .84-1.168.84l-3.222.186c-.093-.186 0-.653.327-.746l.84-.233V9.854L7.822 9.76c-.094-.42.14-1.026.793-1.073l3.456-.233 4.764 7.279v-6.44l-1.215-.14c-.093-.514.28-.887.747-.933zM1.936 1.035l13.31-.98c1.634-.14 2.055-.047 3.082.7l4.249 2.986c.7.513.934.653.934 1.213v16.378c0 1.026-.373 1.634-1.68 1.726l-15.458.934c-.98.047-1.448-.093-1.962-.747l-3.129-4.06c-.56-.747-.793-1.306-.793-1.96V2.667c0-.839.374-1.54 1.447-1.632z" /></svg> },
                         ].map(src => (
@@ -4109,7 +4110,7 @@ export default function App() {
 
           {/* Input Area — floats over the scroll area; messages scroll beneath the glass box */}
           <div
-            className="absolute bottom-0 inset-x-0 z-20 p-3 md:p-8 md:pb-10 pointer-events-none">
+            className={`absolute bottom-0 inset-x-0 ${(showLangMenu || showKbDropdown) ? 'z-[45]' : 'z-20'} p-3 md:p-8 md:pb-10 pointer-events-none`}>
             {/* Hidden file input — images and PDFs */}
             <input
               ref={fileInputRef}
@@ -4285,15 +4286,15 @@ export default function App() {
                             animate={{ opacity: 1, y: 0, scale: 1 }}
                             exit={{ opacity: 0, y: 6, scale: 0.97 }}
                             transition={{ duration: 0.15, ease: 'easeOut' }}
-                            className="absolute bottom-full mb-2 left-0 bg-white dark:bg-slate-900 rounded-xl shadow-xl border border-slate-100 dark:border-slate-800 overflow-hidden z-60 min-w-40">
+                            className="absolute bottom-full mb-2 left-0 bg-white dark:bg-slate-900 rounded-xl shadow-xl border border-slate-100 dark:border-slate-800 overflow-hidden z-60 min-w-40 p-1.5 space-y-0.5">
                             {LANGUAGES.map(lang => (
                               <button
                                 key={lang.code}
                                 type="button"
                                 onClick={() => { setSelectedLang(lang); setShowLangMenu(false); }}
-                                className={`w-full flex items-center justify-between px-4 py-2 text-xs transition-colors ${selectedLang.code === lang.code
+                                className={`studio-card studio-card-clip relative w-full flex items-center justify-between px-3.5 py-2 rounded-lg text-xs transition-colors ${selectedLang.code === lang.code
                                     ? 'bg-primary/10 text-primary font-semibold'
-                                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                                    : 'text-slate-700 dark:text-slate-300'
                                   }`}
                               >
                                 <span>{lang.label}</span>
@@ -4406,26 +4407,26 @@ export default function App() {
               exit={{ x: 320, opacity: 0 }}
               transition={{ type: 'tween', duration: 0.55, ease: [0.22, 1, 0.36, 1] }}
               data-ms-wrap="right"
-              className="fixed lg:absolute inset-y-0 right-0 z-50 lg:z-50 flex shrink-0 flex-col w-80 bg-slate-50 dark:bg-slate-900 border-l border-slate-100 dark:border-slate-800 overflow-hidden">
+              className="fixed lg:absolute inset-y-0 right-0 lg:inset-y-3 lg:right-3 z-50 lg:z-50 flex shrink-0 flex-col w-80 bg-slate-50 dark:bg-slate-900 border-l lg:border border-slate-100 lg:border-slate-200 dark:border-slate-800 dark:lg:border-slate-700/60 lg:rounded-2xl lg:shadow-[0_4px_20px_rgba(15,23,42,0.10)] dark:lg:shadow-[0_4px_20px_rgba(0,0,0,0.45)] overflow-hidden">
               <div
-                className="w-80 h-full flex flex-col shrink-0">
-                <div data-tour="ai-studio" className="p-6 border-b border-slate-200 dark:border-slate-700">
-                  <div className="flex items-center justify-between mb-2">
-                    <h3 className="studio-pill font-display font-bold text-lg text-primary dark:text-slate-100 tracking-tight cursor-default">AI Studio</h3>
+                className="w-80 h-full flex flex-col shrink-0 relative">
+                {/* Floating AI Studio pill — no bar behind it; the tools scroll underneath */}
+                <div data-tour="ai-studio" className="absolute top-0 left-0 right-0 z-10 px-5 pt-5 pointer-events-none">
+                  <div className="flex items-center justify-between">
+                    <h3 className="studio-pill pointer-events-auto bg-white dark:bg-slate-800 shadow-sm font-display font-bold text-lg text-primary dark:text-slate-100 tracking-tight cursor-default">AI Studio</h3>
                     <div className="flex items-center gap-2">
                       {/* Mobile close button */}
                       <button
-                        className="lg:hidden p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors"
+                        className="lg:hidden pointer-events-auto p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors"
                         onClick={() => setRightDrawerOpen(false)}
                       >
                         <X className="w-4 h-4" />
                       </button>
                     </div>
                   </div>
-                  <p className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">Transform your research into media assets.</p>
                 </div>
 
-                <div ref={studioScrollRef} className="p-5 overflow-y-auto flex-1">
+                <div ref={studioScrollRef} className="px-5 pb-5 pt-[4.25rem] overflow-y-auto flex-1">
                   <div className="grid grid-cols-2 gap-3">
                     {(() => {
                       const scrollDown = () => setTimeout(() => studioScrollRef.current?.scrollTo({ top: studioScrollRef.current.scrollHeight, behavior: 'smooth' }), 950);
