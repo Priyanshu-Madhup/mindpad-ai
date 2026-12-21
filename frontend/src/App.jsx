@@ -570,7 +570,6 @@ export default function App() {
   const [newNotifTitle, setNewNotifTitle] = useState('');
   const [newNotifMessage, setNewNotifMessage] = useState('');
   const [sendingNotif, setSendingNotif] = useState(false);
-  const [sendingBroadcast, setSendingBroadcast] = useState(false);
 
   const visibleNotifs = notifications.filter(n => !dismissedNotifs.includes(n.id));
   const unreadCount = visibleNotifs.length;
@@ -735,27 +734,6 @@ export default function App() {
       await fetchNotifications();
     } finally {
       setSendingNotif(false);
-    }
-  };
-
-  const broadcastEmail = async () => {
-    if (!newNotifTitle.trim() || !newNotifMessage.trim()) return;
-    if (!(await confirmDialog({ title: 'Send email to all users?', message: `Subject: ${newNotifTitle.trim()}`, confirmText: 'Send to everyone' }))) return;
-    setSendingBroadcast(true);
-    try {
-      const token = await getToken();
-      const res = await fetch(`${BACKEND_URL}/broadcast-email`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ subject: newNotifTitle.trim(), body: newNotifMessage.trim() }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'Failed');
-      notify(`✅ Email sent to ${data.recipients} recipient(s).`);
-    } catch (err) {
-      notify(`❌ Broadcast failed: ${err.message}`);
-    } finally {
-      setSendingBroadcast(false);
     }
   };
 
@@ -3221,14 +3199,6 @@ export default function App() {
                             className="flex-1 py-1.5 text-xs font-semibold bg-primary text-white rounded-lg hover:opacity-90 disabled:opacity-50 transition-all"
                           >
                             {sendingNotif ? 'Sending...' : 'Notify Everyone'}
-                          </button>
-                          <button
-                            onClick={broadcastEmail}
-                            disabled={sendingBroadcast || !newNotifTitle.trim() || !newNotifMessage.trim()}
-                            title="Send email to all users"
-                            className="flex-1 py-1.5 text-xs font-semibold bg-slate-800 dark:bg-slate-700 text-white rounded-lg hover:opacity-90 disabled:opacity-50 transition-all"
-                          >
-                            {sendingBroadcast ? 'Mailing...' : 'Mail Everyone'}
                           </button>
                         </div>
                       </div>
